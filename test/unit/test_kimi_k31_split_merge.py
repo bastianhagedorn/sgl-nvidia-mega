@@ -1322,7 +1322,7 @@ class K31VerifyQ5(unittest.TestCase):
             )
             self.assertEqual(tactic("mla", 24, 0, rows=2880), gb300["mla"][32])
 
-    def test_q5_breq3_runs_four_ctas_per_kda_head(self):
+    def test_q5_breq3_to_8_run_four_ctas_per_kda_head(self):
         scope = _load(
             "sm103/k3/kda/verify.py",
             {"SM103_TP8_HEADS", "SM103_TP8_VERIFY", "verify_schedule"},
@@ -1333,8 +1333,34 @@ class K31VerifyQ5(unittest.TestCase):
             patch.dict("os.environ", clear=True),
             patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
         ):
-            self.assertEqual(schedule(3, 5, 0, heads=12), (0, 8, 2, 4))
+            for requests in range(3, 9):
+                with self.subTest(requests=requests):
+                    # Q5 takes Q8's TP8 schedule at Breq 3-8: 4 CTAs per head.
+                    self.assertEqual(
+                        schedule(requests, 5, 0, heads=12),
+                        schedule(requests, 8, 0, heads=12),
+                    )
+                    self.assertEqual(schedule(requests, 5, 0, heads=12)[3], 4)
+            # One and two requests keep the default 8 CTAs per head; other GPUs and TP16 too.
+            self.assertEqual(schedule(1, 5, 0, heads=12), (0, 8, 2, 8))
             self.assertEqual(schedule(2, 5, 0, heads=12), (0, 8, 2, 8))
+            self.assertEqual(schedule(4, 5, 0, heads=6), (0, 8, 2, 8))
+        with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+            self.assertEqual(schedule(4, 5, 0, heads=12), (0, 8, 2, 8))
+
+    def test_every_published_tp8_tail_releases_the_next_attnres_at_entry(self):
+        from sgl_nvidia_mega.kimi_k31.sm103.k3.common.policy import batch_table
+
+        scope = _load(
+            "sm103/k3/moe/tail_runtime.py",
+            {"EARLY", "early_batches", "published"},
+            batch_table=batch_table,
+        )
+        early, published = scope["early_batches"], scope["published"]
+        # TP8 Q5 / Q8 one-request verify rows (5, 8) included: every WaveMoeTail batch.
+        self.assertEqual(early(8), {b for b in range(1, 65) if published(8, b)})
+        self.assertEqual(min(early(8)), 5)
+        self.assertEqual(early(16), set(range(9, 65)))
 
 
 class K31DcpQueryGather(unittest.TestCase):

@@ -21,10 +21,17 @@ from .prepared import decode_conv_weight
 # GB300 (SM103) TP8 (12 heads per rank) verify schedules (early, lanes per state row, minimum CTAs per SM, CTAs per
 # head) by (requests, queries), from a TP8 sweep (cold L2, the KDA kernel gates): from Breq 2, 4 CTAs per head beat
 # the default 8 (Breq 4: 9.4 vs 14.7 us). Q5 Breq 3 (15 rows): the KDA layer 34.278 -> 31.189 us on GB300 TP8.
-# Not bitwise vs the default schedule.
+# Q5 Breq 4-8 take Q8's schedules (in-proj GEMM -> verify, cold weights and state: Breq 4 26.5 -> 23.0 us, Breq 8
+# 34.4 -> 26.1 us; Q5 Breq 2 stays at 8, which is faster behind the GEMM). 4 CTAs per head are bitwise vs the
+# default 8 (output, conv window and every ReplaySSM record); 2 CTAs per head are not (the decays).
 SM103_TP8_HEADS = 12
 SM103_TP8_VERIFY: dict = {
     (3, 5): (0, 8, 2, 4),
+    (4, 5): (0, 8, 2, 4),
+    (5, 5): (0, 8, 2, 4),
+    (6, 5): (0, 8, 4, 4),
+    (7, 5): (0, 8, 3, 4),
+    (8, 5): (0, 8, 3, 4),
     (2, 8): (0, 8, 2, 4),
     (3, 8): (0, 8, 2, 4),
     (4, 8): (0, 8, 2, 4),
