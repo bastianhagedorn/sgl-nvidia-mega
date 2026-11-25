@@ -1360,11 +1360,17 @@ class K31DcpQueryGather(unittest.TestCase):
             scope,
         )
         early = scope["early_gather"]
+        # the selection without the DCP top-k exchange: SGLang's chain decides
+        core = types.SimpleNamespace(selection=types.SimpleNamespace(exchange=None))
         with patch.dict("os.environ", clear=True):
-            self.assertFalse(early(None, 40))  # no one-shot merge: NCCL candidates
+            self.assertFalse(early(core, 40))  # no one-shot merge: NCCL candidates
             host._TOPK_MERGE = types.SimpleNamespace(usable=lambda rows: rows <= 32)
-            self.assertTrue(early(None, 32))
-            self.assertFalse(early(None, 40))
+            self.assertTrue(early(core, 32))
+            self.assertFalse(early(core, 40))
+            # the exchange issues no group collective: always early
+            core.selection.exchange = object()
+            host._TOPK_MERGE = None
+            self.assertTrue(early(core, 40))
 
     def test_the_direct_gather_needs_one_clique_with_multicast_on_every_rank(self):
         import functools

@@ -16,3 +16,13 @@ Their raw k / v records are stored in the dtype SGLang's pool declares for them,
 or FP32 (the same for both); the verify kernel writes that dtype and the KDA commit
 folds it, so FP32 records keep the FP32 conv outputs exactly. Any other record dtype
 refuses the setup at startup, with every reason.
+
+Under DCP the verify's DSA top-k runs as one push and one merge per layer
+(`dsa/exchange.py`, `sm103/dsa/topk_exchange.cuh`, adapted from radixark/sglang-k31#307):
+each rank's local top-384 is multicast into every rank's symmetric slot, and one CTA
+per row, launched early by PDL, takes the global top-2048 with SGLang's certificate
+and exact fallback and writes this rank's KV rows and their count. It replaces
+SGLang's candidate top-k, `DcpTopKMerge` and the localize step, and selects the same
+set (the order of a row's keys differs). It serves DCP 8 or 16 over one NVLink domain
+with multicast and contexts up to 2^24 - 1 tokens; elsewhere the verify logs why once
+and keeps SGLang's chain.

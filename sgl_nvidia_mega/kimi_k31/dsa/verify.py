@@ -237,9 +237,11 @@ def dcp_store_args():
 
 class VerifySelection:
     """Verify top-k: stock topk_transform_paged_v2 (the stock target-verify method, deterministic=False,
-    over the stock per-row plan), so the MK matches stock, also on tie-heavy rows where topk_v2 is inexact."""
+    over the stock per-row plan), so the MK matches stock, also on tie-heavy rows where topk_v2 is inexact.
+    Under DCP: the stock DCP selection, or with ``exchange`` (dsa.exchange.DcpTopKExchange) its push and
+    merge kernels, which select the same set."""
 
-    def __init__(self, device, rows, split=None, *, scratch=None):
+    def __init__(self, device, rows, split=None, *, scratch=None, exchange=None):
         self.rows = rows
         self.selected = row_buffer(
             scratch, "selection.selected", rows, (2048,), torch.int32, device
@@ -247,6 +249,33 @@ class VerifySelection:
         self.row_tables = {}
         # (dsa.split.LocalIndexer, 16-rank merge), shared by the layers; None keeps the replicated selection
         self.split = split
+        self.exchange = (
+            exchange if exchange is not None and exchange.usable(rows) else None
+        )
+        self.exchange_out = None
+        if self.exchange is not None:
+            # (widened slots, local rows, counts): the merge's outputs, reused by every step
+            self.exchange_out = (
+                row_buffer(
+                    scratch,
+                    "selection.exchange_slots",
+                    rows,
+                    (2048,),
+                    torch.int32,
+                    device,
+                ),
+                row_buffer(
+                    scratch,
+                    "selection.exchange_local",
+                    rows,
+                    (2048,),
+                    torch.int32,
+                    device,
+                ),
+                row_buffer(
+                    scratch, "selection.exchange_counts", rows, (), torch.int32, device
+                ),
+            )
 
     def row_table(self, table, q):
         """Stock top-k's per-row page table: row r reads request r // q."""
@@ -291,6 +320,17 @@ class VerifySelection:
         )
         scores = _restore_row_stride(scores)
         if step.dcp_size > 1:
+            if self.exchange is not None:
+                # No group collective: nothing to order against the query gather. A request's
+                # query rows read its block-table row (no per-row copy).
+                return self.exchange(
+                    scores,
+                    step.local_contexts.view(-1),
+                    step.causal_lengths,
+                    table,
+                    step.query_width,
+                    self.exchange_out,
+                )
             if collective_after is not None:
                 torch.cuda.current_stream(scores.device).wait_event(collective_after)
             return self.select_dcp(scores, table, step)
@@ -332,7 +372,17 @@ class VerifySelection:
 
 
 class PreparedSparseVerifyMla:
-    def __init__(self, base, weights, rows, max_context, split=None, *, scratch=None):
+    def __init__(
+        self,
+        base,
+        weights,
+        rows,
+        max_context,
+        split=None,
+        *,
+        scratch=None,
+        exchange=None,
+    ):
         self.base = base
         # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
         # the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
@@ -347,7 +397,7 @@ class PreparedSparseVerifyMla:
             None  # the layer input; set by the index-K writer for the fused query
         )
         self.selection = VerifySelection(
-            base.device, rows, split=split, scratch=scratch
+            base.device, rows, split=split, scratch=scratch, exchange=exchange
         )
         self.mla = SparseMla(
             base.device, max_context, rows, heads=base.heads, scratch=scratch
@@ -431,8 +481,10 @@ class PreparedSparseVerifyMla:
         return self
 
     def early_gather(self, rows):
-        """The selection's merge is the one-shot kernel for ``rows`` (no NCCL on the index stream that could run
-        concurrently with a gather on main)."""
+        """The selection's merge is the exchange or the one-shot kernel for ``rows`` (no NCCL on the index stream
+        that could run concurrently with a gather on main)."""
+        if self.selection.exchange is not None:
+            return True
         merge = DCP_SHARDED._TOPK_MERGE
         if merge is None or not merge.usable(rows):
             return False
@@ -555,7 +607,9 @@ class PreparedSparseVerifyMla:
                 self.index_cache,
                 block_table,
                 step,
-                collective_after=self._q_gathered if early else None,
+                collective_after=self._q_gathered
+                if early and self.selection.exchange is None
+                else None,
             )
             if dcp and not early:
                 # After the selection's candidate gather on this stream: one DCP-group
@@ -646,14 +700,20 @@ class SparseVerifyIndexKey:
 class MultiSparseVerifyMla:
     """One fixed scratch profile per row capacity; no step-time allocation."""
 
-    def __init__(self, base, weights, widths, max_context, split=None):
+    def __init__(self, base, weights, widths, max_context, split=None, exchange=None):
         self.base = base
         split = split or {}
         # The widths replay one at a time: one set of widest-width buffers serves them all.
         scratch = RowScratch(base.device, max(widths))
         self.profiles = {
             rows: PreparedSparseVerifyMla(
-                base, weights, rows, max_context, split.get(rows), scratch=scratch
+                base,
+                weights,
+                rows,
+                max_context,
+                split.get(rows),
+                scratch=scratch,
+                exchange=exchange,
             )
             for rows in widths
         }
@@ -708,6 +768,8 @@ class BuiltSparseVerify(BuiltK31Verify):
         self._dcp_logged = set()
         self.split = None  # rows -> (LocalIndexer, SplitMerge), shared by the layers
         self.split_device = None
+        # DCP: the selection's push/merge buffer, shared by the layers (a collective)
+        self.exchange = self._build_exchange(weights, deadline_s)
         for record in weights.layers:
             if record.attention_kind != 0:
                 continue
@@ -726,12 +788,33 @@ class BuiltSparseVerify(BuiltK31Verify):
                 self.widths,
                 weights.context_length,
                 self.split,
+                self.exchange,
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core
             self.indexers[record.layer_id] = MultiSparseVerifyIndexKey(
                 self.indexers[record.layer_id], core
             )
+
+    def _build_exchange(self, weights, deadline_s):
+        """The DCP top-k exchange (dsa.exchange), or None: no DCP, or a reason (logged) the kernels or the
+        group cannot serve it, in which case the selection keeps SGLang's DCP chain."""
+        if dcp_layout()[0] <= 1 or not any(
+            record.attention_kind == 0 for record in weights.layers
+        ):
+            return None
+        from sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
+
+        from .exchange import DcpTopKExchange
+
+        return DcpTopKExchange.create(
+            get_parallel().dcp_group,
+            max_rows=max(self.widths),
+            topk=2048,
+            page_size=64,
+            context_length=weights.context_length,
+            deadline_ns=_deadline_ns(deadline_s),
+        )
 
     def _build_split(self, device, context_length):
         """The context-split indexer (a collective: every TP rank builds the merge's symmetric buffer), or {}
@@ -819,10 +902,16 @@ class BuiltSparseVerify(BuiltK31Verify):
             )
             self._fused_logged.add(key)
         if view.sparse and view.dcp_size > 1 and key not in self._dcp_logged:
+            exchange = any(
+                c.active.selection.exchange is not None
+                for c in self.sparse_cores.values()
+            )
             logger.info(
-                "NVIDIA megakernel: sparse verify under DCP%d (rank %d): CP sparse core + LSE merge Breq=%d Q=%d",
+                "NVIDIA megakernel: sparse verify under DCP%d (rank %d): %s + CP sparse core + LSE merge "
+                "Breq=%d Q=%d",
                 view.dcp_size,
                 view.dcp_rank,
+                "top-k exchange" if exchange else "DcpTopKMerge selection",
                 *key,
             )
             self._dcp_logged.add(key)
