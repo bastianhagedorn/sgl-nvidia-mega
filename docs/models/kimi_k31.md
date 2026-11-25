@@ -36,3 +36,14 @@ by PDL, only merges. It needs 96 gathered heads (DCP x heads per rank) and at mo
 owners; elsewhere the trtllm-gen core runs, its KV split sized from the rank's share
 of the top-k (`dsa/mla.py` `cp_split_window`: ceil(2048 / DCP) keys, one CTA pair a
 row at DCP8). The choice is logged once per width.
+
+A transformer-corrector draft (sgl-project/sglang#52165, e.g. the Domino projector and
+2-layer corrector of Kimi-K3.1-Dflash2-Preview-v2) keeps SGLang's draft forward; inside
+its draft CUDA graph the DFlash runtime replaces the corrector's head and rollout when
+SGLang binds `corrector_sampler`. The block's candidate pool is selected on one NVLink
+multimem all-gather of each rank's top candidates (two CuTe cluster selects, the same
+pool set and base logits as SGLang's NCCL path, ties at the pool's boundary aside), and
+the whole block's rollout runs as one CuTe launch, one 8-CTA cluster per request,
+instead of ~30 launches per slot. The rollout's arithmetic is SGLang's with its own
+summation order (tolerance numerics); a setup either kernel does not serve keeps
+SGLang's head or rollout, logged once on TP rank 0.

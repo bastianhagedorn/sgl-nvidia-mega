@@ -85,6 +85,7 @@ from sglang.srt.speculative.target_verify import adjust_verify_logits
 
 from .aux_graphs import AuxGraphs
 from .commit import KdaCommit
+from .corrector import MegakernelCorrectorDraftSampler, build_corrector_sampler
 from .protocol import DRAFT_CHAINS, NO_DRAFT_CHAIN, offered
 from .sampler import MegakernelSelectorDraftSampler
 
@@ -225,6 +226,9 @@ DFLASH_STOCK_BINDINGS = frozenset(
 # for such a draft; an SGLang without them binds none (test/unit/test_contract.py
 # pins all or none).
 DFLASH_CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
+# SGLang's corrector sampler, built for the megakernel rollout's sampler to run on: an
+# SGLang without it keeps its own sampler for a corrector draft.
+DFLASH_CORRECTOR_SAMPLER_BINDINGS = frozenset({"corrector_sampler"})
 # SGLang's draft KV ring: the draft forward and SGLang's aux write its block locations.
 DFLASH_RING_BINDINGS = frozenset({"draft_kv_ring"})
 # No setup guards: the build offers what the runtime runs on (see the module docstring).
@@ -254,7 +258,12 @@ class K31DFlashRuntime:
 
     # SGLang raises on a name it does not bind: declare its phases only where it has them.
     bindings = DFLASH_BINDINGS | (
-        (DFLASH_STOCK_BINDINGS | DFLASH_CORRECTOR_BINDINGS | DFLASH_RING_BINDINGS)
+        (
+            DFLASH_STOCK_BINDINGS
+            | DFLASH_CORRECTOR_BINDINGS
+            | DFLASH_CORRECTOR_SAMPLER_BINDINGS
+            | DFLASH_RING_BINDINGS
+        )
         & BINDINGS.keys()
     )
     guards = DFLASH_GUARDS
@@ -422,7 +431,9 @@ class K31DFlashRuntime:
                 "DFLASH plain verify deferral on (the %s reads the shard)", consumer
             )
 
-    def draft_sampler(self, lm_head: Any) -> Optional[MegakernelSelectorDraftSampler]:
+    def draft_sampler(
+        self, lm_head: Any
+    ) -> Optional[MegakernelSelectorDraftSampler | MegakernelCorrectorDraftSampler]:
         """Picks the round's phases and returns the megakernel head, which proposes
         inside the draft forward, or None for SGLang's sampler; before the draft graph
         captures (after the worker's attention backends). Collective; every input is
@@ -478,6 +489,16 @@ class K31DFlashRuntime:
         reason = self._round_reason(
             graph_bs=graph_bs, draft_mk=draft_mk, aux_mk=aux_mk, kda_mk=kda_mk
         )
+        # A corrector draft's rollout on the megakernel, inside SGLang's draft graph.
+        corrector_mk, corrector_why, head_why = None, [], []
+        if (
+            reason is None
+            and self._corrector is not None
+            and DFLASH_CORRECTOR_SAMPLER_BINDINGS <= self.bindings
+        ):
+            corrector_mk, corrector_why, head_why = build_corrector_sampler(
+                pull("corrector_sampler"), graph_bs=graph_bs
+            )
         if draft_mk:
             # The draft graph runs only its captured sizes: the head serves each.
             self._round_bs = frozenset(graph_bs)
@@ -514,7 +535,11 @@ class K31DFlashRuntime:
             commit = "mk" if kda_mk else "sglang" if self._recurrent_commit else "-"
             draft = "mk" if draft_mk else "sglang"
             if self._corrector is not None:
-                draft += " (transformer corrector)"
+                if corrector_mk is None:
+                    draft += " (transformer corrector)"
+                else:
+                    head_on = "mk" if corrector_mk._head is not None else "sglang"
+                    draft += f" (transformer corrector, rollout=mk, pool head={head_on})"
             if self._ring is not None:
                 draft += " (draft KV ring)"
             logger.info(
@@ -527,6 +552,21 @@ class K31DFlashRuntime:
                 commit,
                 served,
             )
+        if corrector_why and self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH corrector rollout on SGLang: the megakernel rollout does not "
+                "serve %s",
+                "; ".join(corrector_why),
+            )
+        if head_why and self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH corrector candidate pool on SGLang's head: the one-hop pool head "
+                "does not serve %s",
+                "; ".join(head_why),
+            )
+        if corrector_mk is not None:
+            self._sampler = corrector_mk
+            return corrector_mk
         if not draft_mk:
             return None
         tokens, candidates, q = head.attach_draft_head(

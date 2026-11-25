@@ -538,12 +538,14 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
         _assigned(binding, "GUARDS")
     )
     assert not unguarded, f"{_id(path)}: SGLang has no guard key {sorted(unguarded)}"
-    # SGLang's own phases, its corrector with the corrector's window (sglang#52165) and
-    # its draft KV ring: an SGLang before each binds none of it, one with it binds all.
+    # SGLang's own phases, its corrector with the corrector's window (sglang#52165), its
+    # corrector sampler's builder and its draft KV ring: an SGLang before each binds none
+    # of it, one with it binds all.
     offered = _strings(_assigned(binding, "BINDINGS"))
     for group in (
         "DFLASH_STOCK_BINDINGS",
         "DFLASH_CORRECTOR_BINDINGS",
+        "DFLASH_CORRECTOR_SAMPLER_BINDINGS",
         "DFLASH_RING_BINDINGS",
     ):
         names = _strings(_assigned(runtime, group))
