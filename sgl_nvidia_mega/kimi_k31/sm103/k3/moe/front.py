@@ -506,6 +506,34 @@ SHARED_TACTICS = {
 }
 
 
+# Batches whose routing kernel releases the persistent routed experts at entry
+# (``RouteSitu.early``), per TP for (q = 1, verify steps); B<=2 always do. Their launch
+# and prologue (mbarriers, tensor maps, TMEM, a routeless pass of the grouping) overlap
+# the cross-rank logit wait and the ranking, and their dependency wait returns as the
+# routing kernel ends. Verify 9-32 rows then group the routes in the experts kernel
+# (``experts_runtime.PREGROUP``), and 9-40 rows skip the gate/up join (``prepared.JOIN``),
+# so nothing serializes between routing and the experts. TP8 verify 5-8 rows (the
+# split-K shared chain) gain nothing: the early experts lengthen routing as much.
+EARLY_ROUTE = {8: ("", "9-40:1"), 16: ("", "")}
+# Split-K shared-expert batches (B<=8) whose chain runs on the urgent side stream and
+# whose tail does not join it (``PreparedMoE.finish``): the tail Lamport-polls the
+# shared rows the chain's last kernel pushes, so it keeps its single programmatic
+# dependency on the routed experts and launches as their CTAs exit.
+GATED = {8: ("", "5-8:1"), 16: ("", "")}
+
+
+def route_early(tp, q, batch):
+    """Whether ``batch``'s routing kernel releases the persistent experts at entry, for a
+    deployment whose steps carry ``q`` rows per request (q > 1: verify)."""
+    return batch <= 2 or bool(batch_table(EARLY_ROUTE[tp][q > 1]).get(batch))
+
+
+def shared_gated(tp, q, batch):
+    """Whether ``batch``'s split-K shared chain runs on the urgent side stream with no
+    tail join (B<=8: the fused shared expert takes every wider batch)."""
+    return batch <= 8 and bool(batch_table(GATED[tp][q > 1]).get(batch))
+
+
 def down_sms(tp, q):
     """Per batch, the SMs a split batch's ``SharedDown`` takes from the routed experts'
     grid, for a deployment whose steps carry ``q`` rows per request (q > 1: verify)."""
@@ -551,12 +579,14 @@ def compile_route(
     deadline_ns=0,
     bounded=False,
     fp32=False,
+    early=False,
 ):
+    """``early``: release the persistent experts at entry (B<=2 always do)."""
     kernel = RouteSitu(
         batch,
         shared,
         renorm,
-        batch <= 2,
+        batch <= 2 or early,
         roles,
         polled,
         plan,
@@ -631,6 +661,11 @@ class SharedFront:
             self.merged_args = to_cute(self.merged_maps, 64), to_cute(self.unused)
             geometry = (n, n - shard, valid, box.buffer.shape[-1])
         self.plans: dict[int, tuple] = {}
+        self.verify = q > 1
+        self.released = {b for b in batches if route_early(tp, q, b)}
+        self.gated_batches = {
+            b for b in batches if shared_gated(tp, q, b) and b not in fused
+        }
         for b in batches:
             views = tuple(t[:b] for t in storage)
             logits, gate, ids, weights, h, _, latent = map(to_cute, views)
@@ -648,6 +683,7 @@ class SharedFront:
                 deadline_ns,
                 bounded=q > 1 and b in (8, 16),
                 fp32=tp == 8,
+                early=b in self.released,
             )
             situ = compile_route(
                 b,
@@ -689,6 +725,11 @@ class SharedFront:
 
     def merged_batch(self, batch):
         return batch in self.merged
+
+    def gated(self, batch):
+        """``GATED`` batches: their split-K shared expert runs on the urgent side
+        stream and their tail does not join it (``PreparedMoE.finish``)."""
+        return batch in self.gated_batches
 
     def chained(self, batch):
         """Whether ``batch``'s shared expert is the split-K chain (not a fused kernel)."""

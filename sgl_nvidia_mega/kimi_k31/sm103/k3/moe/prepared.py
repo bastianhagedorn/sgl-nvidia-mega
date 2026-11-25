@@ -20,6 +20,12 @@ class MoEScratch:
         cap, h = max(batches), 6144 // tp
         with torch.accelerator.device_index(self.device.index):
             self.stream = torch.cuda.Stream(device=self.device)
+            # ``SharedFront.gated`` batches: their tail Lamport-polls the shared rows
+            # instead of joining the side stream, so the shared expert runs at the
+            # greatest priority (its CTAs take freed SMs first) and never trails.
+            top = torch.cuda.Stream.priority_range()[1]
+            self.urgent = torch.cuda.Stream(device=self.device, priority=top)
+            self.pending = False  # ``urgent`` work the main stream has not joined
             self.begin, self.shared_done = torch.cuda.Event(), torch.cuda.Event()
             self.gate_done = torch.cuda.Event()  # the split shared expert's front half
             f32, i32, bf16 = torch.float32, torch.int32, torch.bfloat16
@@ -37,9 +43,18 @@ class MoEScratch:
         for b in batches:
             self.views[b] = (self.latent[:b], self.expanded[: b * 16], self.experts)
 
+    def join(self):
+        """The main stream waits for the urgent side stream (once per step)."""
+        if self.pending:
+            torch.cuda.current_stream(self.device).wait_stream(self.urgent)
+            self.pending = False
 
-# TP8 B16: the experts start beside the split gate/up half (+1% E2E).
-JOIN = {8: "9-16:0", 16: ""}
+
+# Split batches whose routed experts wait for the shared expert's gate/up half, per TP
+# for (q = 1, verify steps). TP8 B16: the experts start beside the split gate/up half
+# (+1% E2E). TP8 verify 9-40 rows: the routing kernel releases the experts at entry
+# (``front.EARLY_ROUTE``); the gate/up kernel has taken its SMs by then.
+JOIN = {8: ("9-16:0", "9-40:0"), 16: ("", "")}
 # Opt-in order of the split-K shared-expert chain (gate/up, SiTU, down, push): "side"
 # (default) beside the front and the routed experts; "oproj": on the main stream right
 # after the o-proj, with the front GEMM and routing beside it (vLLM's GB300 TP16 order);
@@ -51,6 +66,11 @@ logger = logging.getLogger(__name__)
 _ORDER_LOGGED = []
 
 
+def joins(tp, verify):
+    """Per split batch, whether its routed experts wait for the gate/up half (default 1)."""
+    return batch_table(JOIN[tp][verify])
+
+
 class PreparedMoE:
     def __init__(self, front, experts, tail, state, *, prefetch=None, layer_idx=None):
         self.front, self.experts, self.tail, self.state = front, experts, tail, state
@@ -58,7 +78,7 @@ class PreparedMoE:
         self.small_batch = None  # optional small-batch chain
         # Split batches whose routed experts launch beside the shared expert's
         # gate/up half instead of after it.
-        self.join = batch_table(JOIN[state.tp])
+        self.join = joins(state.tp, front.verify)
         self.order = os.environ.get(SHARED_ORDER, "side") or "side"
         if self.order not in ("side", "oproj", "after"):
             raise ValueError(f"{SHARED_ORDER}={self.order!r}: unknown order")
@@ -82,7 +102,10 @@ class PreparedMoE:
             _, expanded, buffers = state.views[b]
             publish, planned = tail.publish.get(b, ()), front.planned(b)
             twoshot = b in tail.twoshots
-            experts.prepare(b, buffers, expanded, publish, planned, twoshot, True)
+            experts.prepare(
+                b, buffers, expanded, publish, planned, twoshot, True, front.verify,
+                released=b in front.released,
+            )  # fmt: skip
 
     def run(self, x, out, *, consume=None):
         state, b = self.state, x.shape[0]
@@ -110,13 +133,14 @@ class PreparedMoE:
             self.experts.group(ids)
             return self.finish(b, out, latent, ids, weights, shared, consume)
         state.begin.record(main)
-        with torch.cuda.stream(state.stream):
-            state.stream.wait_event(state.begin)
+        side = state.urgent if self.front.gated(b) else state.stream
+        with torch.cuda.stream(side):
+            side.wait_event(state.begin)
             shared, beside = self.front.shared_expert(x, self.tail)
             if beside is not None:
-                state.gate_done.record(state.stream)
+                state.gate_done.record(side)
                 beside()
-            state.shared_done.record(state.stream)
+            state.shared_done.record(side)
         ids, weights, latent = self.front.route(x)
         self.experts.group(ids)  # pregrouped unit table, beside the shared expert
         if before or (beside is not None and self.join.get(b, 1)):
@@ -162,11 +186,28 @@ class PreparedMoE:
 
     def finish(self, b, out, latent, ids, weights, shared, consume, before=False):
         """The routed experts, the next layer's prefetch fork, then the tail once the
-        shared expert's side stream is done."""
+        shared expert's side stream is done. Gated batches skip that join: their tail
+        Lamport-polls the shared rows the side stream's push kernel peer-stores after
+        the chain's GEMMs have read x and h, so it keeps its single programmatic
+        dependency on the experts; the step joins the urgent stream at its end
+        (``join_moe``)."""
         main = torch.cuda.current_stream(self.state.device)
         expanded = self.experts.run(latent, ids, weights)
         if self.prefetch is not None:
             self.prefetch.fork("next_attention", self.layer_idx, b)
-        if not before:
+        if self.front.gated(b):
+            self.state.pending = True
+        elif not before:
             main.wait_event(self.state.shared_done)
         return self.tail.run(expanded, weights, shared, out, consume=consume)
+
+
+def join_moe(resources):
+    """Join the prepared MoE's urgent side stream, which gated batches leave unjoined
+    until the step's end (``MoEScratch.join``); every layer shares one scratch."""
+    seen = set()
+    for feed in resources.feed_forward.values():
+        state = getattr(feed, "state", None)
+        if isinstance(state, MoEScratch) and id(state) not in seen:
+            seen.add(id(state))
+            state.join()

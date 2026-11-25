@@ -8,6 +8,7 @@ from functools import partial
 import torch
 
 from .sm103.k3.attn_res.prepared import join_aux
+from .sm103.k3.moe.prepared import join_moe
 from .sm103.k3.mla.verify_overlap import VerifyMlaIndexOverlap
 from .verify_binding import VerifyStepView
 from .verify_contract import verify_keys
@@ -130,6 +131,7 @@ class K31VerifyExecutor:
                 first, second = second, first
         if not ready:
             res.final.run(hidden, prefix, blocks, output, aux=self._aux(view, 92))
+        join_moe(res)
         # The draft reads aux_hidden after the step.
         join_aux(torch.cuda.current_stream())
         return output, view.aux_hidden

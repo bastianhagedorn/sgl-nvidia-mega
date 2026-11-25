@@ -335,9 +335,14 @@ class ExpertsKernel(ExpertsGeometry):
     def __init__(
         self, tp, capacity, experts, grid, publish=False,
         stream=True, pregrouped=False, steal=False, activation_floor=None,
-        planned=False,
+        planned=False, warm=False,
     ):  # fmt: skip
         super().__init__(tp, capacity)
+        # ``warm`` (grouped, not pregrouped): a routeless pass of the grouping before
+        # the dependency wait. Its first run in a launch is slower than a repeat, and a
+        # launch the routing kernel releases at entry hides it behind routing. It only
+        # writes this CTA's SMEM, which the grouping after the wait rewrites.
+        self.warm = warm and self.grouped and not pregrouped
         self.activation_floor = (
             tp == 8 if activation_floor is None else activation_floor
         )
@@ -1577,6 +1582,8 @@ class ExpertsKernel(ExpertsGeometry):
                 parity[0] = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)[
                     cta
                 ]
+        if cutlass.const_expr(self.warm):
+            self.group(sm, ids, workspace, Int32(0))
         cute.arch.griddepcontrol_wait()
         counters = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)
         if cutlass.const_expr(self.grouped):

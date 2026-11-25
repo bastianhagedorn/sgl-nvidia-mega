@@ -42,23 +42,28 @@ def streamed(batch):
     return bool(batch_table("4-8:1").get(batch, 0))
 
 
-def pregrouped(tp, batch):
+def pregrouped(tp, batch, verify=False):
     """B>8 experts read the unit table a one-CTA kernel builds after routing, beside
     the fused shared expert (hidden at B9-32; at B64 its time after routing outlasts
-    the shared expert)."""
-    table = batch_table(PREGROUP[tp])
+    the shared expert). ``verify``: a target-verify deployment (its PREGROUP entry)."""
+    table = batch_table(PREGROUP[tp][verify])
     return batch > 8 and bool(table.get(batch, 0))
 
 
-PREGROUP = {8: "9-32:1", 16: "9-32:1"}
+# Per TP for (q = 1, verify steps). TP8 verify 9-32 rows group the routes in the experts
+# kernel: the routing kernel releases them at entry (``front.EARLY_ROUTE``), so the
+# grouping runs right after its end instead of a one-CTA kernel launched behind it
+# whose end the experts then wait for (GB300 one-GPU experts, bitwise: 0.3-0.6 us
+# faster at 10-32 rows even without the early launch).
+PREGROUP = {8: ("9-32:1", ""), 16: ("9-32:1", "9-32:1")}
 # With the shared join skipped (moe.prepared.JOIN), TP8 B16 releases at entry.
 EARLY = {8: "9-16:1", 16: ""}
 
 
-def early_group(tp, batch):
+def early_group(tp, batch, verify=False):
     """Pregrouped batches whose unit-table kernel releases the experts at its entry."""
     table = batch_table(EARLY[tp])
-    return pregrouped(tp, batch) and bool(table.get(batch, 0))
+    return pregrouped(tp, batch, verify) and bool(table.get(batch, 0))
 
 
 def stealing(batch):
@@ -71,9 +76,9 @@ def compile_experts(
     tp, experts, batch, grid, device, publish=False, *knobs, activation_floor=None
 ):
     """Only code and geometry are cached; no owner tensors or descriptors. ``knobs``:
-    (B<=8 stream, pregrouped, steal, B8 plan)."""
-    defaults = (streamed(batch), False, False, False)
-    stream, grouped, steal, planned = knobs + defaults[len(knobs) :]
+    (B<=8 stream, pregrouped, steal, B8 plan, warm grouping pass)."""
+    defaults = (streamed(batch), False, False, False, False)
+    stream, grouped, steal, planned, warm = knobs + defaults[len(knobs) :]
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
         tp,
@@ -86,6 +91,7 @@ def compile_experts(
         steal,
         activation_floor=activation_floor,
         planned=planned,
+        warm=warm,
     )
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -209,14 +215,18 @@ class PersistentExperts:
         self.prepared = {}
 
     def prepare(
-        self, batch, buffers, out, publish=(), planned=False, twoshot=False, early=False
-    ):
+        self, batch, buffers, out, publish=(), planned=False, twoshot=False, early=False,
+        verify=False, released=False,
+    ):  # fmt: skip
         """``publish``: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish (``twoshot``: the ``common.twoshot`` push box); ``planned``: B>8 calls
         find the plan written (by the routing kernel), else run writes it from x first;
-        ``early``: the caller runs ``group`` (pregrouped batches) before ``run``."""
+        ``early``: the caller runs ``group`` (pregrouped batches) before ``run``;
+        ``verify``: a target-verify deployment (``PREGROUP``); ``released``: the routing
+        kernel releases the experts at entry, so grouped batches that group the routes
+        themselves warm the grouping up before the dependency wait."""
         mode = "twoshot" if twoshot else bool(publish)
-        grouped = pregrouped(self.tp, batch)
+        grouped = pregrouped(self.tp, batch, verify)
         planned_b8 = planned and plan_b8(self.tp, batch)
         if planned_b8 and not _PLAN_B8_LOGGED:  # once, not per layer
             _PLAN_B8_LOGGED.append(True)
@@ -227,7 +237,8 @@ class PersistentExperts:
                 "NVIDIA megakernel: routed experts route before the PDL wait (prewait)"
             )
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
-        args += (streamed(batch), grouped, stealing(batch), planned_b8)
+        warm = released and batch > 8 and not grouped
+        args += (streamed(batch), grouped, stealing(batch), planned_b8, warm)
         code = compile_experts(
             self.tp, self.experts, *args, activation_floor=self.activation_floor
         )
@@ -246,7 +257,7 @@ class PersistentExperts:
             )
             plan = plan[:1] if planned else plan
         if grouped:
-            release = early_group(self.tp, batch)
+            release = early_group(self.tp, batch, verify)
             grouping = compile_group(self.tp, self.experts, *args[:3], release)
             group = grouping, ws, early
         self.prepared[batch] = (out, tensor(out), ws, code, publish, plan, maps, group)
