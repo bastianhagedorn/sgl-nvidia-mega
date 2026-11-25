@@ -35,6 +35,46 @@ SM103_TP8_VERIFY: dict = {
 }
 
 
+# ReplaySSM raw V/K record dtypes the verify stores (KdaSplit casts each FP32 value to the
+# ring's element type). SGLang's pool declares the dtype: FP32 when the records follow the
+# FP32 SSM state, BF16 when they follow the conv dtype.
+RECORD_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def ring_reasons(rings, heads):
+    """Every reason the verify cannot write these ReplaySSM rings (rawv, rawk, g, beta):
+    [S,H,L,128] x 3 and [S,H,L] with packed inner axes (the stock commit's layout); raw V/K
+    one dtype of RECORD_DTYPES, g and beta FP32. Empty when they fit."""
+    if len(rings) != 4:
+        return ["ReplaySSM needs rawv, rawk, g and beta"]
+    reasons = []
+    rawv, rawk, g, beta = rings
+    if rawv.dtype not in RECORD_DTYPES or rawk.dtype not in RECORD_DTYPES:
+        reasons.append(
+            f"ReplaySSM raw V/K records must be BF16 or FP32, got rawv {rawv.dtype}, "
+            f"rawk {rawk.dtype}"
+        )
+    elif rawv.dtype != rawk.dtype:
+        reasons.append(
+            f"ReplaySSM rawv ({rawv.dtype}) and rawk ({rawk.dtype}) records must share a dtype"
+        )
+    for name, tensor in (("g", g), ("beta", beta)):
+        if tensor.dtype != torch.float32:
+            reasons.append(f"ReplaySSM {name} must be FP32, got {tensor.dtype}")
+    length = rawv.shape[2] if rawv.ndim > 2 else None
+    tails = ((heads, length, 128),) * 3 + ((heads, length),)
+    for name, tensor, tail in zip(("rawv", "rawk", "g", "beta"), rings, tails):
+        if tuple(tensor.shape[1:]) != tail:
+            reasons.append(
+                f"ReplaySSM {name} shape {tuple(tensor.shape)} is not [S,{','.join(map(str, tail))}]"
+            )
+            continue
+        packed = (length * 128, 128, 1) if len(tail) == 3 else (length, 1)
+        if tensor.stride()[1:] != packed:
+            reasons.append(f"stock commit requires packed ring inner axes ({name})")
+    return reasons
+
+
 def verify_schedule(requests, queries, device, heads=None):
     """GB300: (0, 8, 1 if Q > 8 else 2, 8), and the TP8 table above."""
     capability = torch.cuda.get_device_capability(device)
@@ -71,7 +111,8 @@ class PreparedKdaVerify:
     caches = (conv [S,3,3D] or [S,3D,3], temporal FP32[S,H,128,128]);
     conv_window = BF16[spec_rows,Qcap,3,3D]; rings = (rawv,rawk,g,beta),
     shaped [S,H,L,128] for the first three and [S,H,L] for beta.
-    Raw V/K are BF16, g/beta FP32; L >= Q. Metadata is int32[Breq],
+    Raw V/K are records in the dtype SGLang's pool declares (BF16 or FP32, the
+    same for both), g/beta FP32; L >= Q. Metadata is int32[Breq],
     state slot 0 is valid and a negative state/scratch row is padding.
     """
 
@@ -134,33 +175,32 @@ class PreparedKdaVerify:
             *rings,
         )
 
-    def prepare_caches(self, caches, *, conv_window, rings):
-        if caches[0].dtype != torch.bfloat16 or caches[1].dtype != torch.float32:
-            raise ValueError("KDA verify requires BF16 conv and FP32 temporal pools")
+    def cache_reasons(self, caches, *, conv_window, rings):
+        """Every reason these SGLang pools do not fit the verify; empty when they fit."""
         h, d = self.heads, self.dim
+        reasons = []
+        if caches[0].dtype != torch.bfloat16 or caches[1].dtype != torch.float32:
+            reasons.append("KDA verify requires BF16 conv and FP32 temporal pools")
         if self.weights[0].dtype != torch.float32:
-            raise ValueError("K31 verify requires FP32 convolution weights")
+            reasons.append("K31 verify requires FP32 convolution weights")
         if tuple(caches[1].shape[1:]) != (h, 128, 128):
-            raise ValueError("expected temporal [S,H,128,128]")
-        if caches[1].stride()[1:] != (128 * 128, 128, 1):
-            raise ValueError("stock commit requires packed temporal H/V/K axes")
+            reasons.append("expected temporal [S,H,128,128]")
+        elif caches[1].stride()[1:] != (128 * 128, 128, 1):
+            reasons.append("stock commit requires packed temporal H/V/K axes")
         if tuple(conv_window.shape[-2:]) != (3, 3 * d):
-            raise ValueError("expected conv_window [spec_rows,Qcap,3,3D]")
+            reasons.append("expected conv_window [spec_rows,Qcap,3,3D]")
         if conv_window.dtype != torch.bfloat16:
-            raise ValueError("conv_window must preserve BF16 input taps")
-        if len(rings) != 4:
-            raise ValueError("ReplaySSM needs rawv, rawk, g and beta")
+            reasons.append("conv_window must preserve BF16 input taps")
+        return reasons + ring_reasons(rings, h)
+
+    def prepare_caches(self, caches, *, conv_window, rings):
+        reasons = self.cache_reasons(caches, conv_window=conv_window, rings=rings)
+        if reasons:
+            raise ValueError(
+                "K31 KDA verify cannot use these pools: " + "; ".join(reasons)
+            )
+        h, d = self.heads, self.dim
         length = rings[0].shape[2]
-        for tensor, tail, dtype in zip(
-            rings,
-            ((h, length, 128),) * 3 + ((h, length),),
-            (torch.bfloat16, torch.bfloat16, torch.float32, torch.float32),
-        ):
-            if tuple(tensor.shape[1:]) != tail or tensor.dtype != dtype:
-                raise ValueError("ReplaySSM ring shape/dtype mismatch")
-            packed = (length * 128, 128, 1) if len(tail) == 3 else (length, 1)
-            if tensor.stride()[1:] != packed:
-                raise ValueError("stock commit requires packed ring inner axes")
         for (requests, queries), (pitch, mode) in self.policies.items():
             if requests < 1 or queries < 2 or queries > 16:
                 raise ValueError("KDA ReplaySSM verify covers Q=2..16")

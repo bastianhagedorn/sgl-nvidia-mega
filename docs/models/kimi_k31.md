@@ -10,3 +10,9 @@ host bindings (sgl-project/sglang#48414); on an older SGLang its spec refuses ev
 configuration with that reason. It builds on its own
 copy of the Kimi K3 base (`kimi_k31/k3` and its kernels in `kimi_k31/sm103/k3`), so
 `sgl_nvidia_mega/kimi_k3` and the Kimi K3 path are unchanged.
+
+The verify needs SGLang's KDA ReplaySSM spec rings (`--enable-linear-replayssm-spec`).
+Their raw k / v records are stored in the dtype SGLang's pool declares for them, BF16
+or FP32 (the same for both); the verify kernel writes that dtype and the KDA commit
+folds it, so FP32 records keep the FP32 conv outputs exactly. Any other record dtype
+refuses the setup at startup, with every reason.

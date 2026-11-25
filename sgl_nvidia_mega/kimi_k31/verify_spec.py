@@ -199,6 +199,22 @@ class BuiltK31Verify:
                 self.executor.kda_pools[layer.layer_id] = layer.kda[0]
         self.resources.binding_fingerprint = "k31-verify-abi1"
         self._prepare_front_kda()
+        self._log_records()
+
+    def _log_records(self):
+        """The ReplaySSM record dtype the KDA verify writes, as SGLang's pool declares
+        it (rank-uniform: every rank allocates the same pool); once, on TP rank 0."""
+        from sglang.srt.runtime_context import get_parallel
+
+        pools = next(iter(self.executor.kda_pools.values()), None)
+        if pools is None or int(get_parallel().tp_rank) != 0:
+            return
+        logger.info(
+            "NVIDIA megakernel: KDA verify ReplaySSM records %s (raw k/v, as SGLang's "
+            "pool declares them; g/beta %s; KDA commit folds them as stored)",
+            str(pools.rawv.dtype).removeprefix("torch."),
+            str(pools.log_g.dtype).removeprefix("torch."),
+        )
 
     def _prepare_front_kda(self):
         # front owns this module. Missing implementation must fail loudly before
@@ -350,12 +366,14 @@ class BuiltK31Verify:
         self._count_round("rank-0 broadcast")
 
     def kda_commit_serves(self, spec_state):
-        """Whether kda_commit's kernel folds the target's speculative KDA state (its ring and
-        verify steps; draft.commit.kda_commit_serves)."""
+        """Whether kda_commit's kernel folds the target's speculative KDA state (its ring,
+        record dtype and verify steps; draft.commit.kda_commit_serves)."""
         from .sm103.draft.commit import kda_commit_serves
 
         return kda_commit_serves(
-            spec_state.replayssm_rawk, spec_state.intermediate_conv_window[0]
+            spec_state.replayssm_rawk,
+            spec_state.replayssm_rawv,
+            spec_state.intermediate_conv_window[0],
         )
 
     def kda_commit(self, **kwargs):
