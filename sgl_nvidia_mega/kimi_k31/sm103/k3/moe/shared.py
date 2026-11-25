@@ -26,6 +26,7 @@ from cutlass import Constexpr, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import fake, tensor_maps
+from ..common.policy import batch_table
 from ..common.primitives import (
     acquire_tensormap,
     alloc,
@@ -698,22 +699,38 @@ def compile_shared(tp, batch, device, gate=False, front=None):
         return cute.compile(kernel, *args, make_fake_stream())
 
 
+# SharedDown launch shapes. Persistent: one CTA per SM the routed experts' grid leaves
+# (``sms``), each with DOWN_BUDGET of SMEM. Queued (QUEUED batches): ROWS one-tile CTAs
+# of 64/96 KB (two per SM) that run on the left SMs beside the experts and take each
+# experts SM as it frees (an experts CTA holds ~224 KB of SMEM, so none shares its SM);
+# a few persistent CTAs cannot expand after the routed grid has drained.
+DOWN_BUDGET = 200 * 1024
+QUEUED = {8: "13-24:1", 16: ""}
+
+
+def down_shape(tp, batch, sms):
+    """(CTAs, SMEM bytes per CTA) of ``SharedDown`` for ``batch`` rows beside a routed
+    experts grid that leaves ``sms`` SMs."""
+    if batch_table(QUEUED[tp]).get(batch):
+        return ROWS, (64 if batch <= 16 else 96) * 1024
+    if not 1 <= sms <= ROWS:  # each CTA owns whole 64-row tiles
+        raise ValueError(f"SharedDown on {sms} SMs: needs 1..{ROWS} (one tile each)")
+    return sms, DOWN_BUDGET
+
+
 @functools.cache
 def compile_down(tp, batch, device, sms, *, ctas=None, budget=None):
     """Arguments: h, ``weight_maps``, RS peers, parity, rank, capacity.
 
-    ``sms`` is the caller's reservation beside the routed experts; ``ctas`` and
-    ``budget`` independently select the down grid and per-CTA shared storage.
+    ``sms`` is the caller's reservation beside the routed experts (``down_shape``);
+    ``ctas`` and ``budget`` independently override the down grid and per-CTA shared
+    storage.
     """
     args: tuple = (fake((batch, 6144 // tp)), fake((256,), None, c.Uint8, 64))
     args += (fake((tp,), None, Int64), Int32(0), Int32(0), Int32(0))
-    # Each output tile can leave the queue as soon as an expert SM becomes free.
-    # A few persistent CTAs cannot expand after the routed grid has drained.
-    wide = tp == 8 and 13 <= batch <= 24
-    if ctas is None:
-        ctas = ROWS if wide else sms
-    if budget is None:
-        budget = ((64 if batch <= 16 else 96) if wide else 200) * 1024
+    shape = down_shape(tp, batch, sms)
+    ctas = shape[0] if ctas is None else ctas
+    budget = shape[1] if budget is None else budget
     kernel = SharedDown(tp, batch, ctas, budget)
     with torch.accelerator.device_index(device):
         return cute.compile(kernel, *args, make_fake_stream())

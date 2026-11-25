@@ -484,8 +484,11 @@ FUSED, SPLIT = "9-64:1", "9-12:6,13-24:4,25-64:2"
 # Per-TP overrides of SPLIT entries, (q = 1, verify steps): on real prompts (GB300
 # SPEED-Bench 8k mixed) SharedDown on 2 SMs outlasts the experts at M32 (TP8
 # q=1 B32: 3 SMs, -5.4% step). Verify steps (q > 1) share experts among a request's q
-# tokens: TP8 DL7 M16/32/64 -5.9/-12.9/-1.1%, TP16 M32 -5.9%.
-SPLITS = {8: ("25-32:3", "13-16:6,25-32:4,33-64:3"), 16: ("", "25-32:3")}
+# tokens: TP8 DL7 M16/32/64 -5.9/-12.9/-1.1%, TP16 M32 -5.9%. TP8 verify 9-12 rows (two
+# requests at q = 5): on 6 SMs (~43 us) SharedDown outlasts the routed experts (25-61
+# us per layer) on many layers, and the MoE tail waits for it; on 8 SMs (~33 us) it
+# ends inside them.
+SPLITS = {8: ("25-32:3", "9-12:8,13-16:6,25-32:4,33-64:3"), 16: ("", "25-32:3")}
 # Split batches whose front GEMM rows join the gate/up kernel as extra M-tiles (one
 # kernel instead of two that slow each other ~2x side by side).
 MERGED = {8: "41-64:1", 16: "33-64:1"}
@@ -501,6 +504,12 @@ SHARED_TACTICS = {
         "1-8:128.8.1.3,9-16:64.16.1.3,17-32:64.32.1.3,33-64:64.64.1.3",
     ),
 }
+
+
+def down_sms(tp, q):
+    """Per batch, the SMs a split batch's ``SharedDown`` takes from the routed experts'
+    grid, for a deployment whose steps carry ``q`` rows per request (q > 1: verify)."""
+    return batch_table(f"{SPLIT},{SPLITS[tp][q > 1]}")
 
 
 @functools.cache
@@ -608,8 +617,7 @@ class SharedFront:
         dev, n = packed.device.index, packed.shape[0]
         fused = batch_table(FUSED)
         fused = {b for b in batches if b > 8 and counters is not None and fused.get(b)}
-        verify = q > 1
-        split = batch_table(f"{SPLIT},{SPLITS[tp][verify]}")
+        split = down_sms(tp, q)
         self.split = {b: split[b] for b in fused if split.get(b)}  # down SMs
         if fused:  # TMA maps and counters of the fused kernel
             self.maps = weight_maps(gate_up, down)
