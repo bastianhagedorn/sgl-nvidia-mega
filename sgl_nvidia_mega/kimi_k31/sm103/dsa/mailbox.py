@@ -635,7 +635,7 @@ def compile_value(
 _TCS_LOGGED = set()
 
 
-def _log_tcs(rows, reasons, rank):
+def _log_tcs(rows, groups, reasons, rank):
     """Once per width and process, on DCP rank 0 (= TP rank 0: the mailbox needs DCP =
     TP): which core the DCP sparse verify runs."""
     if rows in _TCS_LOGGED or rank != 0:
@@ -649,9 +649,10 @@ def _log_tcs(rows, reasons, rank):
         )
     else:
         logger.info(
-            "NVIDIA megakernel: DCP sparse verify at %d rows runs TcsDecode (pushing) + "
+            "NVIDIA megakernel: DCP sparse verify at %d rows runs %s (pushing) + "
             "DcpSparseValue (merge only)",
             rows,
+            "TcsDecode" if groups == 4 else "TcsDecodePair",
         )
 
 
@@ -692,14 +693,22 @@ class MailboxDcp:
         )
         sms = torch.cuda.get_device_properties(base.device).multi_processor_count
         gathered = box.size * box.heads
-        from .tcs_decode import compile_tcs, tcs_reasons
+        from .tcs_decode import compile_tcs, tcs_plan
 
-        reasons = tcs_reasons(rows, gathered, box.size, box.q_heads, sms)
-        if not reasons:
+        groups, reasons = tcs_plan(rows, gathered, box.size, box.q_heads, sms)
+        if groups:
             self.tcs[rows] = compile_tcs(
-                rows, gathered, box.q_heads, 2048, box.heads, box.size, box.cap, device
+                rows,
+                gathered,
+                box.q_heads,
+                2048,
+                box.heads,
+                box.size,
+                box.cap,
+                device,
+                groups,
             )
-        _log_tcs(rows, reasons, box.rank)
+        _log_tcs(rows, groups, reasons, box.rank)
         pushed = rows in self.tcs
         self.kernels[rows, q] = (
             compile_query(

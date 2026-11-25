@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kimi K3.1 DCP sparse verify core on CPU: the KV split window the trtllm-gen CP core is
 sized with (dsa/mla.py cp_split_window), the widths the pushing TcsDecode serves
-(sm103/dsa/tcs_decode.py tcs_reasons, every reason listed), and DcpSparseValue's grid with
+(sm103/dsa/tcs_decode.py tcs_plan: TcsDecode, TcsDecodePair or neither, every reason listed), and DcpSparseValue's grid with
 and without the pushing decode before it. The kernels themselves are checked on GPUs."""
 
 import sys
@@ -44,24 +44,31 @@ class SplitWindow(unittest.TestCase):
 
 
 @unittest.skipIf(tcs_decode is None, f"tcs_decode module unavailable: {TCS_SKIP}")
-class TcsReasons(unittest.TestCase):
-    def test_served_widths(self):
+class TcsPlan(unittest.TestCase):
+    def test_one_wave_of_clusters(self):
         for rows in (1, 5, 8, 10, 16, 20, 32, 37):
-            self.assertEqual(tcs_decode.tcs_reasons(rows, 96, 8, 128), [], rows)
-        self.assertEqual(tcs_decode.tcs_reasons(8, 96, 16, 128), [])
+            self.assertEqual(tcs_decode.tcs_plan(rows, 96, 8, 128), (4, []), rows)
+        self.assertEqual(tcs_decode.tcs_plan(8, 96, 16, 128), (4, []))
+
+    def test_pairs_past_one_wave_of_clusters(self):
+        for rows in (38, 40, 64, 74):
+            self.assertEqual(tcs_decode.tcs_plan(rows, 96, 8, 128), (2, []), rows)
+        self.assertEqual(tcs_decode.tcs_plan(40, 96, 8, 128, sms=160), (4, []))
 
     def test_every_reason_is_listed(self):
-        reasons = tcs_decode.tcs_reasons(64, 128, 32, 120)
+        groups, reasons = tcs_decode.tcs_plan(75, 128, 32, 120)
+        self.assertEqual(groups, 0)
         self.assertEqual(len(reasons), 3, reasons)
         joined = "; ".join(reasons)
         self.assertIn("128 gathered heads", joined)
         self.assertIn("DCP 32 owners", joined)
-        self.assertIn("64 rows: 256 CTAs exceed one wave on 148 SMs", joined)
+        self.assertIn(
+            "75 rows: 150 CTAs of TcsDecodePair exceed one wave on 148 SMs", joined
+        )
 
     def test_wide_steps_keep_trtllm(self):
-        self.assertEqual(len(tcs_decode.tcs_reasons(38, 96, 8, 128)), 1)
-        self.assertEqual(len(tcs_decode.tcs_reasons(40, 96, 8, 128)), 1)
-        self.assertEqual(tcs_decode.tcs_reasons(40, 96, 8, 128, sms=160), [])
+        self.assertEqual(tcs_decode.tcs_plan(75, 96, 8, 128)[0], 0)
+        self.assertEqual(tcs_decode.tcs_plan(80, 96, 8, 128)[0], 0)
 
     def test_sentinels_match_the_mailbox(self):
         self.assertEqual(tcs_decode.Q_SENT, mailbox.Q_SENT)

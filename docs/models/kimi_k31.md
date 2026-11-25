@@ -28,7 +28,8 @@ with multicast and contexts up to 2^24 - 1 tokens; elsewhere the verify logs why
 and keeps SGLang's chain.
 
 Under DCP with the q mailbox, up to one wave of rows the verify's sparse attention runs
-TcsDecode (4 CTAs a row) (`sm103/dsa/tcs_decode.py`, from vLLM's specialized K3.1 decode): a
+TcsDecode (4 CTAs a row), then TcsDecodePair
+(2 CTAs a row), (`sm103/dsa/tcs_decode.py`, from vLLM's specialized K3.1 decode): a
 cluster of CTAs per row on tcgen05 that pushes the merged rows and LSEs straight into
 the head owners' mailboxes and re-arms the q mailbox, so DcpSparseValue, launched early
 by PDL, only merges. It needs 96 gathered heads (DCP x heads per rank) and at most 16
