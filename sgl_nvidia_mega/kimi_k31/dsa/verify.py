@@ -382,6 +382,7 @@ class PreparedSparseVerifyMla:
         *,
         scratch=None,
         exchange=None,
+        mailbox=None,
     ):
         self.base = base
         # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
@@ -416,6 +417,8 @@ class PreparedSparseVerifyMla:
         self.dcp_size = dcp_layout()[0]
         self.cp_mla = None
         self.direct_qag = None
+        # DCP: the layer's q mailbox + DcpSparseValue (sm103/dsa/mailbox.MailboxDcp), or None
+        self.mailbox = mailbox if self.dcp_size > 1 else None
         if self.dcp_size > 1:
             self.cp_mla = CpSparseMla(
                 base.device,
@@ -425,8 +428,11 @@ class PreparedSparseVerifyMla:
                 scratch=scratch,
             )
             # Each rank multicasts its FP8 heads straight into the core's query rows; CpSparseMla
-            # bounds the heads and rows to the buffer's.
-            self.direct_qag = _direct_query_state(get_parallel().dcp_group, base.device)
+            # bounds the heads and rows to the buffer's. The mailbox path publishes them itself.
+            if self.mailbox is None:
+                self.direct_qag = _direct_query_state(
+                    get_parallel().dcp_group, base.device
+                )
             if self.direct_qag is not None:
                 # Bind the full padded buffer before capture, not the 96-head
                 # slice returned by all_gather_inner. No copy or rebind at run time.
@@ -468,7 +474,10 @@ class PreparedSparseVerifyMla:
                 self.base.device.index,
                 q,
             )
-            if self.cp_mla is not None:  # the merged rows hold this rank's heads only
+            if self.mailbox is not None:
+                # the publishing query, QueryWait and DcpSparseValue
+                self.mailbox.prepare(self.base, cache, rows, q)
+            elif self.cp_mla is not None:  # the merged rows hold this rank's heads only
                 self.cp_values[rows, q] = _padded_value(
                     rows,
                     self.base.heads,
@@ -569,6 +578,17 @@ class PreparedSparseVerifyMla:
             )
         # Under DCP the latent row of a written token lives on its owning rank only.
         write_slots = step.local_slots if dcp else slots
+        if dcp and self.mailbox is not None:
+            return self._run_mailbox(
+                projected,
+                out,
+                cache=cache,
+                block_table=block_table,
+                lengths=lengths,
+                q=q,
+                step=step,
+                write_slots=write_slots,
+            )
         args = (
             to_cute(projected[:, :2112]),
             qnorm,
@@ -641,6 +661,38 @@ class PreparedSparseVerifyMla:
         )
         return out
 
+    def _run_mailbox(
+        self, projected, out, *, cache, block_table, lengths, q, step, write_slots
+    ):
+        """DCP on the q mailbox: this rank's query publishes into every rank's q mailbox on
+        main (beside the indexer chain on the index stream); the CP core reads the gathered
+        mailbox; DcpSparseValue pushes the partial rows to their head owners, merges this
+        rank's heads and applies W_UV + gate into ``out``. No group collective."""
+        b, mbox = self.base, self.mailbox
+        rows = projected.shape[0]
+        s = stream(b.device)
+        main = torch.cuda.current_stream(b.device)
+        self.index_stream.wait_stream(main)
+        if not self.packed_index_gate:
+            self.index_stream.wait_stream(self.gate_stream)
+        mbox.query(b, rows, q, projected, cache, write_slots, s)
+        with torch.cuda.stream(self.index_stream):
+            if self.fused_index:
+                iq, gates = self.index_projection.run(self.hidden, projected)
+            else:
+                iq, gates = self.index_projection.project_query(projected)
+            selected = self.selection.run(
+                iq, gates, self.index_cache, block_table, step
+            )
+        main.wait_stream(self.index_stream)
+        local_rows, counts = selected
+        partial, lse = mbox.core(
+            self.cp_mla, cache, local_rows, counts, b.stock_scales, rows
+        )
+        self.cp_latent = None  # merged in DcpSparseValue's shared memory only
+        mbox.value(b, rows, q, partial, lse, counts, projected, lengths, out, s)
+        return out
+
 
 class SparseVerifyIndexKey:
     def __init__(self, base, core):
@@ -700,7 +752,16 @@ class SparseVerifyIndexKey:
 class MultiSparseVerifyMla:
     """One fixed scratch profile per row capacity; no step-time allocation."""
 
-    def __init__(self, base, weights, widths, max_context, split=None, exchange=None):
+    def __init__(
+        self,
+        base,
+        weights,
+        widths,
+        max_context,
+        split=None,
+        exchange=None,
+        mailbox=None,
+    ):
         self.base = base
         split = split or {}
         # The widths replay one at a time: one set of widest-width buffers serves them all.
@@ -714,6 +775,7 @@ class MultiSparseVerifyMla:
                 split.get(rows),
                 scratch=scratch,
                 exchange=exchange,
+                mailbox=mailbox,
             )
             for rows in widths
         }
@@ -770,6 +832,9 @@ class BuiltSparseVerify(BuiltK31Verify):
         self.split_device = None
         # DCP: the selection's push/merge buffer, shared by the layers (a collective)
         self.exchange = self._build_exchange(weights, deadline_s)
+        # DCP: the q / partial mailboxes, shared by the layers (a collective)
+        self.dcp_box = self._build_dcp_box(weights)
+        mla_index = 0
         for record in weights.layers:
             if record.attention_kind != 0:
                 continue
@@ -782,6 +847,21 @@ class BuiltSparseVerify(BuiltK31Verify):
                 self.split = self._build_split(
                     self.split_device, weights.context_length
                 )
+            mailbox = None
+            if self.dcp_box is not None:
+                from sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
+
+                from ..sm103.dsa.mailbox import MailboxDcp
+
+                # MLA layer i uses mailbox parity i % 2 (24 layers a step: it also
+                # alternates across steps)
+                mailbox = MailboxDcp(
+                    self.dcp_box,
+                    mla_index % 2,
+                    attention.core,
+                    _deadline_ns(deadline_s),
+                )
+            mla_index += 1
             core = MultiSparseVerifyMla(
                 attention.core,
                 IndexWeights(a[10], a[11], a[1], sc[0]),
@@ -789,6 +869,7 @@ class BuiltSparseVerify(BuiltK31Verify):
                 weights.context_length,
                 self.split,
                 self.exchange,
+                mailbox,
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core
@@ -814,6 +895,25 @@ class BuiltSparseVerify(BuiltK31Verify):
             page_size=64,
             context_length=weights.context_length,
             deadline_ns=_deadline_ns(deadline_s),
+        )
+
+    def _build_dcp_box(self, weights):
+        """The DCP q mailbox (sm103/dsa/mailbox), or None: no DCP, or a reason (logged) the
+        kernels or the group cannot serve it, in which case the verify gathers the query and
+        merges the heads with SGLang's all-to-all reduce."""
+        records = [r for r in weights.layers if r.attention_kind == 0]
+        if dcp_layout()[0] <= 1 or not records:
+            return None
+        from ..sm103.dsa.mailbox import create_box
+
+        parallel = get_parallel()
+        heads = self.resources.attention[records[0].layer_id].core.heads
+        return create_box(
+            parallel.dcp_group,
+            heads,
+            max(self.widths),
+            int(parallel.tp_size),
+            int(parallel.tp_rank),
         )
 
     def _build_split(self, device, context_length):
