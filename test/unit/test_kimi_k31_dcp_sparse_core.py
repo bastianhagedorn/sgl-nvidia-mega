@@ -81,11 +81,29 @@ class ValueGrid(unittest.TestCase):
     def test_pushed_merge_has_no_push_only_ctas(self):
         for rows in (5, 20, 40, 64):
             stock = mailbox.DcpSparseValue(12, 8, rows, 5, 128)
-            pushed = mailbox.DcpSparseValue(12, 8, rows, 5, 128, pushed=True)
-            self.assertEqual(pushed.grid[:2], stock.grid[:2])
+            pushed = mailbox.DcpSparseValue(12, 8, rows, 5, 128, sms=152, pushed=True)
             self.assertEqual(pushed.grid[2], 1)
+            self.assertEqual(stock.rows_per_cta, 16)
             self.assertTrue(pushed.pushed)
             self.assertFalse(stock.pushed)
+
+    def test_pushed_merge_rows_per_cta(self):
+        # (rows, R): the fewest of 2 / 4 / 8 rows per CTA leaving a sixth of 152 SMs free
+        for rows, per in (
+            (5, 2),
+            (8, 2),
+            (10, 2),
+            (16, 2),
+            (20, 2),
+            (32, 4),
+            (40, 4),
+            (64, 8),
+        ):
+            value = mailbox.DcpSparseValue(12, 8, rows, 5, 128, sms=152, pushed=True)
+            self.assertEqual(value.rows_per_cta, per, rows)
+            self.assertEqual(value.grid, (12, -(-rows // per), 1), rows)
+            self.assertLessEqual(12 * value.grid[1], 152 - 152 // 6)
+        self.assertEqual(mailbox.merge_rows(12, 512, 152), 16)
 
     def test_stock_grid_unchanged(self):
         # one wave of push-only CTAs, at least 4 chunks per thread (DcpValue's rule)

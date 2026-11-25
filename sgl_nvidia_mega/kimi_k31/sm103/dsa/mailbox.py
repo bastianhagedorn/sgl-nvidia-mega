@@ -356,6 +356,18 @@ def compile_wait(rows, gathered, q_heads, device, deadline_ns=0):
         )
 
 
+def merge_rows(heads, batch, sms):
+    """Rows per merging CTA of the pushed DcpSparseValue: the fewest of 2, 4 and 8 whose
+    grid (``heads`` x ceil(batch / R)) leaves a sixth of the ``sms`` SMs to the o-proj
+    launched under it (PDL), else 16. Fewer rows per CTA shorten each CTA's serial merge
+    (a 16-row CTA merges two 8-row halves); R = 2 rather than 1 is vLLM's measured choice
+    (DcpValue VALUE_ROWS: it keeps SMs free for the kernel after it)."""
+    for rows in (2, 4, 8):
+        if heads * -(-batch // rows) <= sms - sms // 6:
+            return rows
+    return 16
+
+
 class DcpSparseValue:
     """The DCP tail of one K3.1 sparse verify layer, one 512-thread CTA per (head, 16 rows)
     plus push-only CTAs (z > 0). Every rank pushes its local partial rows (+ base-2 LSE) of
@@ -371,8 +383,11 @@ class DcpSparseValue:
 
     ``pushed``: the decode before it (sm103/dsa/tcs_decode.TcsDecode) already pushed every
     rank's rows and LSEs into the owners' mailboxes and re-armed the q mailbox, so this
-    kernel only merges (one CTA per (head, 16 rows), no push-only CTAs) and releases its
-    dependent right after its PDL wait; the merge and W_UV are unchanged."""
+    kernel only merges and releases its dependent right after its PDL wait. It then runs one
+    CTA per (head, ``rows_per_cta`` rows) (merge_rows; no push-only CTAs): a row's merge,
+    W_UV and gate are the same operations in the same order whatever CTA takes it (the MMA's
+    output rows depend on their own input rows only), so results are bitwise those of the
+    16-row CTAs."""
 
     def __init__(
         self, heads, size, batch, q, q_heads, sms=148, deadline_ns=0, pushed=False
@@ -392,9 +407,12 @@ class DcpSparseValue:
         # 4 16 B chunks per thread (DcpValue's rule).
         pushers = min(max(1, sms // merge), -(-chunks // (merge * 512 * 4)))
         self.pushed = pushed
+        self.rows_per_cta = 16
         if pushed:
             pushers = 1
-        self.grid = (heads, tiles, pushers)
+            self.rows_per_cta = merge_rows(heads, batch, sms)
+            self.tiles = -(-batch // self.rows_per_cta)
+        self.grid = (heads, self.tiles, pushers)
 
     @cute.jit
     def __call__(self, *args):
@@ -472,17 +490,18 @@ class DcpSparseValue:
         head, tile, _ = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
         group, quarter = lane // 4, lane % 4
-        t0 = tile * 16
+        R: cutlass.Constexpr = self.rows_per_cta  # this CTA's rows t0 .. t0 + R - 1
+        t0 = tile * R
         col = head * 128 + 32 * (warp // 4) + 8 * (warp % 4) + 2 * quarter
         gates = []
         for r in cutlass.range_constexpr(2):
             word = Uint32(0)
-            if t0 + group + 8 * r < B:
+            if (group + 8 * r < R) & (t0 + group + 8 * r < B):
                 word = load_words(
                     at(gate, t0 + group + 8 * r, col), count=1, mutable=True
                 )[0]
             gates.append(unpack_bf16(word))
-        if t0 + warp < B:  # warp r: the source weights of row t0 + r
+        if (warp < R) & (t0 + warp < B):  # warp r: the source weights of row t0 + r
             lse = Float32(EMPTY_LSE)
             if lane < D:
                 source = at(lbox, lane, t0 + warp, head)
@@ -510,11 +529,12 @@ class DcpSparseValue:
                 scales[warp, lane] = scale
         cute.arch.sync_threads()
         chunk = tid % 64
-        for half in cutlass.range_constexpr(2):  # rows r and r + 8, 16 B chunk
+        # rows r and r + 8 (R > 8), 16 B chunk; MMA rows past R are never stored
+        for half in cutlass.range_constexpr(-(-R // 8)):
             r = tid // 64 + 8 * half
             merged = zeros(8, Float32)
             total = Float32(0)
-            if t0 + r < B:
+            if (r < R) & (t0 + r < B):
                 for s0 in cutlass.range_constexpr(0, D, 8):  # 8 polls in flight
                     sources = [
                         at(box, s, t0 + r, head, 8 * chunk)
@@ -554,7 +574,7 @@ class DcpSparseValue:
         acc = [parts[0, k] + parts[1, k] for k in range(4)]
         for r in cutlass.range_constexpr(2):
             t = t0 + group + 8 * r
-            if t < B:
+            if (group + 8 * r < R) & (t < B):
                 # Padded rows may hold a NaN gate; keep inactive rows zero.
                 lo, hi = Float32(0), Float32(0)
                 if lengths[t // self.q] > 0:
