@@ -42,6 +42,7 @@ partials and FP32 LSEs.
 """
 
 import logging
+import math
 from functools import cache
 
 import cutlass
@@ -52,7 +53,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
 from ...verify_contract import Q8_REQUEST_BATCHES
-from ..k3.common.host import fake, layout, prepare_shared_carveout, to_cute
+from ..k3.common.host import fake, layout, prepare_shared_carveout, stream, to_cute
 from ..k3.common.primitives import (
     add_rn,
     alloc,
@@ -366,9 +367,16 @@ class DcpSparseValue:
     sources, max 0 when none, acc = fma(x_s, w_s, acc) in source-rank order, sum of w_s
     in rank order, out = BF16(div.full(acc, max(sum, 1)))) and apply W_UV (BF16 MMA, FP32
     accumulation) and the sigmoid gate exactly as MlaValue (same MMA order and rounding
-    points; padded requests: zero rows). Rows are tokens, ``q`` per request."""
+    points; padded requests: zero rows). Rows are tokens, ``q`` per request.
 
-    def __init__(self, heads, size, batch, q, q_heads, sms=148, deadline_ns=0):
+    ``pushed``: the decode before it (sm103/dsa/tcs_decode.TcsDecode) already pushed every
+    rank's rows and LSEs into the owners' mailboxes and re-armed the q mailbox, so this
+    kernel only merges (one CTA per (head, 16 rows), no push-only CTAs) and releases its
+    dependent right after its PDL wait; the merge and W_UV are unchanged."""
+
+    def __init__(
+        self, heads, size, batch, q, q_heads, sms=148, deadline_ns=0, pushed=False
+    ):
         self.heads, self.size, self.batch, self.q, self.q_heads = (
             heads,
             size,
@@ -383,6 +391,9 @@ class DcpSparseValue:
         # Push-only CTAs spread the NVLink stores over more SMs: up to one wave, at least
         # 4 16 B chunks per thread (DcpValue's rule).
         pushers = min(max(1, sms // merge), -(-chunks // (merge * 512 * 4)))
+        self.pushed = pushed
+        if pushed:
+            pushers = 1
         self.grid = (heads, tiles, pushers)
 
     @cute.jit
@@ -406,8 +417,9 @@ class DcpSparseValue:
             for c in range(16)
         ]
         cute.arch.griddepcontrol_wait()
-        self.push_rows(args, head, tile, pusher, tid)
-        cute.arch.fence_acq_rel_gpu()  # the q mailbox re-arm lands before this rank's later stores
+        if cutlass.const_expr(not self.pushed):
+            self.push_rows(args, head, tile, pusher, tid)
+            cute.arch.fence_acq_rel_gpu()  # the q mailbox re-arm lands before this rank's later stores
         # The o-proj is released after the pushes, so its weight preload never delays them.
         cute.arch.griddepcontrol_launch_dependents()
         if pusher == 0:
@@ -571,7 +583,17 @@ class DcpSparseValue:
 
 @cache
 def compile_value(
-    heads, size, rows, q, q_heads, uv, pitch, device, sms=148, deadline_ns=0
+    heads,
+    size,
+    rows,
+    q,
+    q_heads,
+    uv,
+    pitch,
+    device,
+    sms=148,
+    deadline_ns=0,
+    pushed=False,
 ):
     """DcpSparseValue of ``rows`` (``q`` per request); ``uv``: the (shape, stride, dtype) of
     W_UV, ``pitch``: the projected rows' (the gate follows the 2112 query / KV columns)."""
@@ -605,9 +627,32 @@ def compile_value(
         output,
     )
     args += (Int32(0), Int32(0), make_fake_stream())
-    value = DcpSparseValue(heads, size, rows, q, q_heads, sms, deadline_ns)
+    value = DcpSparseValue(heads, size, rows, q, q_heads, sms, deadline_ns, pushed)
     with torch.accelerator.device_index(device):
         return cute.compile(value, *args)
+
+
+_TCS_LOGGED = set()
+
+
+def _log_tcs(rows, reasons, rank):
+    """Once per width and process, on DCP rank 0 (= TP rank 0: the mailbox needs DCP =
+    TP): which core the DCP sparse verify runs."""
+    if rows in _TCS_LOGGED or rank != 0:
+        return
+    _TCS_LOGGED.add(rows)
+    if reasons:
+        logger.info(
+            "NVIDIA megakernel: DCP sparse verify at %d rows runs the trtllm-gen core (%s)",
+            rows,
+            "; ".join(reasons),
+        )
+    else:
+        logger.info(
+            "NVIDIA megakernel: DCP sparse verify at %d rows runs TcsDecode (pushing) + "
+            "DcpSparseValue (merge only)",
+            rows,
+        )
 
 
 class MailboxDcp:
@@ -617,6 +662,8 @@ class MailboxDcp:
     keyed by layouts), before any capture."""
 
     def __init__(self, box, parity, base, deadline_ns=0):
+        # rows -> the pushing TcsDecode (sm103/dsa/tcs_decode), where it serves that width
+        self.tcs = {}
         if base.heads != box.heads:
             raise ValueError(
                 f"DCP q mailbox: layer has {base.heads} heads, box {box.heads}"
@@ -645,6 +692,15 @@ class MailboxDcp:
         )
         sms = torch.cuda.get_device_properties(base.device).multi_processor_count
         gathered = box.size * box.heads
+        from .tcs_decode import compile_tcs, tcs_reasons
+
+        reasons = tcs_reasons(rows, gathered, box.size, box.q_heads, sms)
+        if not reasons:
+            self.tcs[rows] = compile_tcs(
+                rows, gathered, box.q_heads, 2048, box.heads, box.size, box.cap, device
+            )
+        _log_tcs(rows, reasons, box.rank)
+        pushed = rows in self.tcs
         self.kernels[rows, q] = (
             compile_query(
                 rows,
@@ -667,6 +723,7 @@ class MailboxDcp:
                 device,
                 sms,
                 self.deadline_ns,
+                pushed,
             ),
         )
 
@@ -695,8 +752,31 @@ class MailboxDcp:
     def core(self, cp_mla, cache, local_rows, counts, scales, rows):
         """trtllm-gen sparse MLA of every rank's heads (the gathered mailbox) over the
         local shard into the box's rows / LSE (no per-call allocation, no fixup: rows with
-        count 0 are empty in the merge)."""
+        count 0 are empty in the merge). Where TcsDecode serves ``rows``, it runs instead
+        and pushes the rows and LSEs into the owners' mailboxes itself."""
         box = self.box
+        tcs = self.tcs.get(rows)
+        if tcs is not None:
+            if local_rows.stride() != (2048, 1) or counts.dtype != torch.int32:
+                raise RuntimeError(
+                    f"TcsDecode reads [rows, 2048] int32 rows and int32 counts, got "
+                    f"{tuple(local_rows.shape)} / {tuple(local_rows.stride())}, {counts.dtype}"
+                )
+            softmax, out_scale = scales
+            tcs(
+                to_cute(box.q[self.parity]),
+                to_cute(cache.view(torch.uint8).view(-1, 576)),
+                to_cute(local_rows, 4),
+                to_cute(counts, 4),
+                to_cute(box.rows[:rows]),
+                to_cute(box.rows_lse[:rows], 4),
+                Float32(softmax * math.log2(math.e)),
+                Float32(out_scale),
+                *self.peers,
+                *self.ids,
+                stream(cache.device),
+            )
+            return box.rows[:rows], box.rows_lse[:rows]
         query = (
             box.q[self.parity, :rows]
             .view(torch.float8_e4m3fn)

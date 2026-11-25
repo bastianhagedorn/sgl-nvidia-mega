@@ -116,3 +116,10 @@ follows vLLM's IndexerLocalTopk and ExchangeMerge CuTe DSL kernels in
 vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/ at commit 78e9a0c28093
 (Apache License 2.0, Copyright contributors to the vLLM project), with SGLang's
 signed-zero tie rule and a deadline-bound peer wait.
+
+Portions are adapted from vLLM (https://github.com/vllm-project/vllm): the pushing
+DCP sparse decode in sgl_nvidia_mega/kimi_k31/sm103/dsa/tcs_decode.py is vLLM's TcsDecode
+from vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py as
+shipped in vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b) (Apache
+License 2.0, Copyright contributors to the vLLM project), unchanged but for this
+package's module layout and the mailboxes it pushes into.

@@ -27,7 +27,11 @@ set (the order of a row's keys differs). It serves DCP 8 or 16 over one NVLink d
 with multicast and contexts up to 2^24 - 1 tokens; elsewhere the verify logs why once
 and keeps SGLang's chain.
 
-Under DCP the verify's sparse attention core (trtllm-gen sparse MLA over the keys this
-rank owns) sizes its KV split from the rank's share of the top-k (`dsa/mla.py`
-`cp_split_window`: ceil(2048 / DCP) keys), so a DCP8 row runs one CTA pair and no
-split reduction.
+Under DCP with the q mailbox, up to one wave of rows the verify's sparse attention runs
+TcsDecode (4 CTAs a row) (`sm103/dsa/tcs_decode.py`, from vLLM's specialized K3.1 decode): a
+cluster of CTAs per row on tcgen05 that pushes the merged rows and LSEs straight into
+the head owners' mailboxes and re-arms the q mailbox, so DcpSparseValue, launched early
+by PDL, only merges. It needs 96 gathered heads (DCP x heads per rank) and at most 16
+owners; elsewhere the trtllm-gen core runs, its KV split sized from the rank's share
+of the top-k (`dsa/mla.py` `cp_split_window`: ceil(2048 / DCP) keys, one CTA pair a
+row at DCP8). The choice is logged once per width.
