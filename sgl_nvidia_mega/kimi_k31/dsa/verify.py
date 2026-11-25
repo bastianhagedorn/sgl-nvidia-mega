@@ -425,6 +425,7 @@ class PreparedSparseVerifyMla:
                 max_context,
                 rows,
                 heads=self.dcp_size * base.heads,
+                dcp_size=self.dcp_size,
                 scratch=scratch,
             )
             # Each rank multicasts its FP8 heads straight into the core's query rows; CpSparseMla

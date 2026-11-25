@@ -714,7 +714,7 @@ class MailboxDcp:
             qk_rope_head_dim=64,
             block_tables=local_rows.unsqueeze(1),
             seq_lens=counts,
-            max_seq_len=cp_mla.max_context,
+            max_seq_len=cp_mla.split_window,  # sizes the KV split (dsa.mla.cp_split_window)
             sparse_mla_top_k=2048,
             out=out,
             bmm1_scale=scales[0],

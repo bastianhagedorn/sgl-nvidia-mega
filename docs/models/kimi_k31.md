@@ -26,3 +26,8 @@ SGLang's candidate top-k, `DcpTopKMerge` and the localize step, and selects the 
 set (the order of a row's keys differs). It serves DCP 8 or 16 over one NVLink domain
 with multicast and contexts up to 2^24 - 1 tokens; elsewhere the verify logs why once
 and keeps SGLang's chain.
+
+Under DCP the verify's sparse attention core (trtllm-gen sparse MLA over the keys this
+rank owns) sizes its KV split from the rank's share of the top-k (`dsa/mla.py`
+`cp_split_window`: ceil(2048 / DCP) keys), so a DCP8 row runs one CTA pair and no
+split reduction.
