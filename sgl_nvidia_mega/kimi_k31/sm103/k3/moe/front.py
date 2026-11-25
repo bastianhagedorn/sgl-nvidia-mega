@@ -33,6 +33,7 @@ from ..common.primitives import (
 from ..gemm.projection import PreparedProjection
 from ..gemm.ws_gemm import WsGemm
 from .experts import PLAN_BYTES, plan_b8, plan_chunk
+from .experts_runtime import claimed_pairs
 from .projection import Fp32FrontGemm
 from .routing import router_add
 from .routing import router_sigmoid as sigmoid
@@ -489,6 +490,13 @@ FUSED, SPLIT = "9-64:1", "9-12:6,13-24:4,25-64:2"
 # us per layer) on many layers, and the MoE tail waits for it; on 8 SMs (~33 us) it
 # ends inside them.
 SPLITS = {8: ("25-32:3", "9-12:8,13-16:6,25-32:4,33-64:3"), 16: ("", "25-32:3")}
+# Per TP for (q = 1, verify steps): split batches whose routed experts run the claimed
+# work list (``experts_runtime.CLAIMED``) with SharedDown on more SMs than SPLITS gives
+# it. The work list ends ~5 us sooner, and SharedDown on 4 SMs (~65 us at 20 rows) then
+# ends after it, so the MoE tail waits; on 6 persistent SMs it ends inside the experts.
+# The experts launch on the SMs left and keep SPLITS' grid as their FC1 K split
+# (``PersistentExperts.cuts``), so their outputs do not change.
+CLAIMED_SPLITS = {8: ("", "17-24:6"), 16: ("", "")}
 # Split batches whose front GEMM rows join the gate/up kernel as extra M-tiles (one
 # kernel instead of two that slow each other ~2x side by side).
 MERGED = {8: "41-64:1", 16: "33-64:1"}
@@ -647,8 +655,14 @@ class SharedFront:
         dev, n = packed.device.index, packed.shape[0]
         fused = batch_table(FUSED)
         fused = {b for b in batches if b > 8 and counters is not None and fused.get(b)}
-        split = down_sms(tp, q)
-        self.split = {b: split[b] for b in fused if split.get(b)}  # down SMs
+        split, verify = down_sms(tp, q), q > 1
+        # The static engine's down SMs: the claimed experts' FC1 K split keeps them.
+        self.cut = {b: split[b] for b in fused if split.get(b)}
+        wider = batch_table(CLAIMED_SPLITS[tp][verify])
+        self.split = {  # down SMs
+            b: wider.get(b, s) if claimed_pairs(tp, b, verify) else s
+            for b, s in self.cut.items()
+        }
         if fused:  # TMA maps and counters of the fused kernel
             self.maps = weight_maps(gate_up, down)
             self.fused = to_cute(self.maps, 64), to_cute(counters)
@@ -699,10 +713,10 @@ class SharedFront:
             code = None
             if b in self.merged:
                 gate = compile_shared(tp, b, dev, True, geometry)
-                code = gate, compile_down(tp, b, dev, self.split[b])
+                code = gate, compile_down(tp, b, dev, self.split[b], verify=verify)
             elif b in self.split:
                 gate = compile_shared(tp, b, dev, gate=True)
-                code = gate, compile_down(tp, b, dev, self.split[b])
+                code = gate, compile_down(tp, b, dev, self.split[b], verify=verify)
             elif b in fused:
                 code = compile_shared(tp, b, dev)
             self.plans[b] = views, front, route, situ, args + self.scalars, extra, code

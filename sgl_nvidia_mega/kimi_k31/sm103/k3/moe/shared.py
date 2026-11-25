@@ -703,15 +703,18 @@ def compile_shared(tp, batch, device, gate=False, front=None):
 # (``sms``), each with DOWN_BUDGET of SMEM. Queued (QUEUED batches): ROWS one-tile CTAs
 # of 64/96 KB (two per SM) that run on the left SMs beside the experts and take each
 # experts SM as it frees (an experts CTA holds ~224 KB of SMEM, so none shares its SM);
-# a few persistent CTAs cannot expand after the routed grid has drained.
+# a few persistent CTAs cannot expand after the routed grid has drained. Per TP for
+# (q = 1, verify steps). Verify 17-24 rows run SharedDown persistent on the SMs the
+# claimed routed experts leave (``front.CLAIMED_SPLITS``): released at the routing
+# kernel's entry, the experts are resident before SharedDown launches.
 DOWN_BUDGET = 200 * 1024
-QUEUED = {8: "13-24:1", 16: ""}
+QUEUED = {8: ("13-24:1", "13-16:1"), 16: ("", "")}
 
 
-def down_shape(tp, batch, sms):
+def down_shape(tp, batch, sms, verify=False):
     """(CTAs, SMEM bytes per CTA) of ``SharedDown`` for ``batch`` rows beside a routed
-    experts grid that leaves ``sms`` SMs."""
-    if batch_table(QUEUED[tp]).get(batch):
+    experts grid that leaves ``sms`` SMs; ``verify``: a target-verify deployment."""
+    if batch_table(QUEUED[tp][verify]).get(batch):
         return ROWS, (64 if batch <= 16 else 96) * 1024
     if not 1 <= sms <= ROWS:  # each CTA owns whole 64-row tiles
         raise ValueError(f"SharedDown on {sms} SMs: needs 1..{ROWS} (one tile each)")
@@ -719,16 +722,16 @@ def down_shape(tp, batch, sms):
 
 
 @functools.cache
-def compile_down(tp, batch, device, sms, *, ctas=None, budget=None):
+def compile_down(tp, batch, device, sms, *, ctas=None, budget=None, verify=False):
     """Arguments: h, ``weight_maps``, RS peers, parity, rank, capacity.
 
     ``sms`` is the caller's reservation beside the routed experts (``down_shape``);
     ``ctas`` and ``budget`` independently override the down grid and per-CTA shared
-    storage.
+    storage; ``verify``: a target-verify deployment (``QUEUED``).
     """
     args: tuple = (fake((batch, 6144 // tp)), fake((256,), None, c.Uint8, 64))
     args += (fake((tp,), None, Int64), Int32(0), Int32(0), Int32(0))
-    shape = down_shape(tp, batch, sms)
+    shape = down_shape(tp, batch, sms, verify)
     ctas = shape[0] if ctas is None else ctas
     budget = shape[1] if budget is None else budget
     kernel = SharedDown(tp, batch, ctas, budget)

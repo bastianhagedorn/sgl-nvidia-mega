@@ -11,7 +11,10 @@ import unittest
 
 from sgl_nvidia_mega.kimi_k31.sm103.k3.common.policy import batch_table
 from sgl_nvidia_mega.kimi_k31.sm103.k3.moe import front, shared
-from sgl_nvidia_mega.kimi_k31.sm103.k3.moe.experts_runtime import device_grids
+from sgl_nvidia_mega.kimi_k31.sm103.k3.moe.experts_runtime import (
+    claimed_pairs,
+    device_grids,
+)
 
 GB300_SMS = 152
 KB = 1024
@@ -21,13 +24,22 @@ def plan(tp, q, requests, sms=GB300_SMS):
     """(rows, down SMs, SharedDown CTAs, SMEM per CTA, experts grid) of a step of
     ``requests`` requests at ``q`` rows each, as ``SharedFront`` and ``PreparedMoE``
     set them up; None past the rows when the shared expert is not split."""
-    rows = requests * q
-    split = front.down_sms(tp, q).get(rows) if batch_table(front.FUSED).get(rows) else 0
-    if not split:
+    rows, verify = requests * q, q > 1
+    cut = front.down_sms(tp, q).get(rows) if batch_table(front.FUSED).get(rows) else 0
+    if not cut:
         return rows, None
+    wider = batch_table(front.CLAIMED_SPLITS[tp][verify])
+    split = wider.get(rows, cut) if claimed_pairs(tp, rows, verify) else cut
     default, grids = device_grids(tp, sms)
     grid = min(grids.get(rows, default), sms - split)
-    return (rows, split, *shared.down_shape(tp, rows, split), grid)
+    return (rows, split, *shared.down_shape(tp, rows, split, verify), grid)
+
+
+def cut_grid(tp, q, rows, sms=GB300_SMS):
+    """The grid whose static split cuts the claimed experts' FC1 tiles
+    (``PersistentExperts.cuts``, set by ``PreparedMoE``)."""
+    default, grids = device_grids(tp, sms)
+    return min(grids.get(rows, default), sms - front.down_sms(tp, q)[rows])
 
 
 class SharedDownPlanTest(unittest.TestCase):
@@ -37,7 +49,7 @@ class SharedDownPlanTest(unittest.TestCase):
             1: (5, None),  # B<=8: the split-K chain, no SharedDown
             2: (10, 8, 8, 200 * KB, 144),
             3: (15, 6, shared.ROWS, 64 * KB, 146),
-            4: (20, 4, shared.ROWS, 96 * KB, 148),
+            4: (20, 6, 6, 200 * KB, 146),  # beside the claimed experts
             5: (25, 4, 4, 200 * KB, 148),
             6: (30, 4, 4, 200 * KB, 148),
             7: (35, 3, 3, 200 * KB, 149),
@@ -52,7 +64,7 @@ class SharedDownPlanTest(unittest.TestCase):
         expected = {
             1: (8, None),
             2: (16, 6, shared.ROWS, 64 * KB, 146),
-            3: (24, 4, shared.ROWS, 96 * KB, 148),
+            3: (24, 6, 6, 200 * KB, 146),  # beside the claimed experts
             4: (32, 4, 4, 200 * KB, 148),
             5: (40, 3, 3, 200 * KB, 149),
             8: (64, 3, 3, 200 * KB, 149),
@@ -60,6 +72,20 @@ class SharedDownPlanTest(unittest.TestCase):
         for requests, row in expected.items():
             with self.subTest(requests=requests):
                 self.assertEqual(plan(8, 8, requests), row)
+
+    def test_tp8_verify_claimed_experts_keep_the_static_k_split(self):
+        # 17-24 verify rows: SharedDown on 6 persistent SMs, the claimed experts on the
+        # 146 left, their FC1 K segments still cut as the 148-CTA static engine's.
+        for rows in range(9, 65):
+            with self.subTest(rows=rows):
+                _, split, ctas, _, grid = plan(8, rows, 1)  # verify: one request
+                wide = 17 <= rows <= 24
+                self.assertEqual((split, ctas) == (6, 6), wide)  # persistent on 6
+                self.assertEqual(cut_grid(8, rows, rows) - grid, 2 if wide else 0)
+        # Plain decode keeps SPLITS' SMs and grid.
+        for rows in range(9, 65):
+            with self.subTest(rows=rows):
+                self.assertEqual(cut_grid(8, 1, rows), plan(8, 1, rows)[-1])
 
     def test_tp8_verify_9_to_12_rows_take_8_sms(self):
         for rows in range(9, 13):

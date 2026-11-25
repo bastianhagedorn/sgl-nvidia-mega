@@ -224,6 +224,10 @@ class PersistentExperts:
         self.activation_floor = False if activation_floor is None else activation_floor
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         self.grid, self.grids = device_grids(self.tp, sms)
+        # Per batch, the grid whose static split cuts claimed FC1 tiles into K segments
+        # (default: the launch grid); a caller that launches the claimed list on fewer
+        # CTAs keeps the static engine's outputs by keeping its grid here.
+        self.cuts: dict[int, int] = {}
         scalars = (beta, linear_beta, 0)
         self.scalars = tuple(map(c.Float32, scalars))
         # The experts kernel uses maps 0-1 (L2 promotion on w13); the TP8 B1 cluster
@@ -287,7 +291,7 @@ class PersistentExperts:
         steal = stealing(batch) and not claimed
         walk = (static(batch), dynamic(batch)) if walk is None else walk
         args += (streamed(batch), grouped, steal, planned_b8, warm, *walk)
-        args += (claimed, args[1] if claimed else 0)
+        args += (claimed, self.cuts.get(batch, args[1]) if claimed else 0)
         code = compile_experts(
             self.tp, self.experts, *args, activation_floor=self.activation_floor
         )

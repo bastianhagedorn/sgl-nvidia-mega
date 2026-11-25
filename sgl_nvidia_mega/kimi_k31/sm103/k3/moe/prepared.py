@@ -84,6 +84,8 @@ class PreparedMoE:
             raise ValueError(f"{SHARED_ORDER}={self.order!r}: unknown order")
         self.sms = torch.cuda.get_device_properties(state.device).multi_processor_count
         for b, sms in front.split.items():  # the split's down CTAs take the SMs left
+            # The claimed experts' FC1 K split: the grid SPLITS leaves (``front.cut``).
+            experts.cuts[b] = min(experts.grid_for(b), self.sms - front.cut[b])
             experts.grids[b] = min(experts.grid_for(b), self.sms - sms)
         if (
             self.order == "after"
