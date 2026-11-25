@@ -50,14 +50,12 @@ def pregrouped(tp, batch, verify=False):
     return batch > 8 and bool(table.get(batch, 0))
 
 
-# Per TP for (q = 1, verify steps). TP8 verify 9-32 rows group the routes in the experts
-# kernel: the routing kernel releases them at entry (``front.EARLY_ROUTE``), so the
-# grouping runs right after its end instead of a one-CTA kernel launched behind it
-# whose end the experts then wait for (GB300 one-GPU experts, bitwise: 0.3-0.6 us
-# faster at 10-32 rows even without the early launch).
-PREGROUP = {8: ("9-32:1", ""), 16: ("9-32:1", "9-32:1")}
-# With the shared join skipped (moe.prepared.JOIN), TP8 B16 releases at entry.
-EARLY = {8: "9-16:1", 16: ""}
+# Per TP for (q = 1, verify steps). TP8 grouped batches run the claimed work list
+# (``CLAIMED``), which groups the routes in the experts kernel: a released batch groups
+# right after the routing kernel's end instead of waiting for a one-CTA kernel launched
+# behind it.
+PREGROUP = {8: ("", ""), 16: ("9-32:1", "9-32:1")}
+EARLY = {8: "", 16: ""}
 
 
 def early_group(tp, batch, verify=False):
@@ -71,14 +69,52 @@ def stealing(batch):
     return batch > 8 and bool(batch_table("9-64:1").get(batch, 0))
 
 
+def static(batch):
+    """Streamed B<=8 with TP8 FC2 pairs: the MMA warp walks the producer's static
+    schedule (``ExpertsKernel.consume_static``) and FC2(B) is dealt by stage count
+    (``ExpertsKernel.balance``)."""
+    return bool(batch_table(STATIC).get(batch, 0))
+
+
+def dynamic(batch):
+    """Static B<=8: FC2 tile-pair jobs claimed from a grid-wide counter
+    (``ExpertsKernel.dynamic``): CTA stream rates vary by a few us per call, so a
+    static FC2 slice leaves the slowest CTA as the kernel's tail."""
+    return static(batch) and bool(batch_table(DYNAMIC).get(batch, 0))
+
+
+# TP8 4-8 rows (GB300 one-GPU experts, bit-identical): q = 5 routings 5 rows 27.0 ->
+# 23.8 us, 8 rows 33.2 -> 28.8 us (static walk alone: 24.8 / 30.4); q = 1 routings
+# 5 rows 37.0 -> 32.2 us, 8 rows 50.5 -> 44.9 us.
+STATIC = "4-8:1"
+DYNAMIC = "4-8:1"
+
+
+def claimed_pairs(tp, batch, verify=False):
+    """FC2 tile pairs per claim of the claimed work list (``ExpertsKernel.claimed``)
+    for a grouped batch, or 0 (the static grouped engine)."""
+    return batch_table(CLAIMED[tp][verify]).get(batch, 0) if batch > 8 else 0
+
+
+# Per TP for (q = 1, verify steps): grouped batches whose experts run the claimed work
+# list, and its FC2 tile pairs per claim (bit-identical outputs: FC1 tiles keep the
+# static split's K segments and their sum order). TP8 claims two tile pairs at every
+# grouped width (GB300 one-GPU experts, q = 1, 5 and 8 routings: 9-64 rows 4-8 us
+# faster than the static engine; one pair per claim loses at 35+ rows).
+CLAIMED = {8: ("9-64:2", "9-64:2"), 16: ("", "")}
+
+
 @functools.cache
 def compile_experts(
     tp, experts, batch, grid, device, publish=False, *knobs, activation_floor=None
 ):
     """Only code and geometry are cached; no owner tensors or descriptors. ``knobs``:
-    (B<=8 stream, pregrouped, steal, B8 plan, warm grouping pass)."""
-    defaults = (streamed(batch), False, False, False, False)
-    stream, grouped, steal, planned, warm = knobs + defaults[len(knobs) :]
+    (B<=8 stream, pregrouped, steal, B8 plan, warm grouping pass, static walk, dynamic
+    FC2, claimed tile pairs, the static grid whose split cuts claimed FC1 tiles)."""
+    defaults = (streamed(batch), False, False, False, False, False, False, 0, 0)
+    stream, grouped, steal, planned, warm, walk, claims, claimed, cuts = (
+        knobs + defaults[len(knobs) :]
+    )
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
         tp,
@@ -92,6 +128,10 @@ def compile_experts(
         activation_floor=activation_floor,
         planned=planned,
         warm=warm,
+        static=walk,
+        dynamic=claims,
+        claimed=claimed,
+        cut_grid=cuts,
     )
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -216,7 +256,7 @@ class PersistentExperts:
 
     def prepare(
         self, batch, buffers, out, publish=(), planned=False, twoshot=False, early=False,
-        verify=False, released=False,
+        verify=False, released=False, claimed=None, walk=None,
     ):  # fmt: skip
         """``publish``: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish (``twoshot``: the ``common.twoshot`` push box); ``planned``: B>8 calls
@@ -224,7 +264,8 @@ class PersistentExperts:
         ``early``: the caller runs ``group`` (pregrouped batches) before ``run``;
         ``verify``: a target-verify deployment (``PREGROUP``); ``released``: the routing
         kernel releases the experts at entry, so grouped batches that group the routes
-        themselves warm the grouping up before the dependency wait."""
+        themselves warm the grouping up before the dependency wait. ``claimed`` / ``walk``
+        replace the tables' (``claimed_pairs``; (``static``, ``dynamic``)) for tests."""
         mode = "twoshot" if twoshot else bool(publish)
         grouped = pregrouped(self.tp, batch, verify)
         planned_b8 = planned and plan_b8(self.tp, batch)
@@ -237,8 +278,16 @@ class PersistentExperts:
                 "NVIDIA megakernel: routed experts route before the PDL wait (prewait)"
             )
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
+        if claimed is None:
+            claimed = claimed_pairs(self.tp, batch, verify)
+        claimed = claimed if self.tp == 8 and batch > 8 else 0
+        if claimed:
+            grouped = False  # the claimed engine groups the routes itself
         warm = released and batch > 8 and not grouped
-        args += (streamed(batch), grouped, stealing(batch), planned_b8, warm)
+        steal = stealing(batch) and not claimed
+        walk = (static(batch), dynamic(batch)) if walk is None else walk
+        args += (streamed(batch), grouped, steal, planned_b8, warm, *walk)
+        args += (claimed, args[1] if claimed else 0)
         code = compile_experts(
             self.tp, self.experts, *args, activation_floor=self.activation_floor
         )

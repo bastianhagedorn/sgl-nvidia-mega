@@ -510,8 +510,8 @@ SHARED_TACTICS = {
 # (``RouteSitu.early``), per TP for (q = 1, verify steps); B<=2 always do. Their launch
 # and prologue (mbarriers, tensor maps, TMEM, a routeless pass of the grouping) overlap
 # the cross-rank logit wait and the ranking, and their dependency wait returns as the
-# routing kernel ends. Verify 9-32 rows then group the routes in the experts kernel
-# (``experts_runtime.PREGROUP``), and 9-40 rows skip the gate/up join (``prepared.JOIN``),
+# routing kernel ends. Verify 9-40 rows then group the routes in the experts kernel
+# (``experts_runtime.CLAIMED``), and skip the gate/up join (``prepared.JOIN``),
 # so nothing serializes between routing and the experts. TP8 verify 5-8 rows (the
 # split-K shared chain) gain nothing: the early experts lengthen routing as much.
 EARLY_ROUTE = {8: ("", "9-40:1"), 16: ("", "")}

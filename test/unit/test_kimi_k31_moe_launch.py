@@ -65,15 +65,18 @@ class MoeLaunchPlanTest(unittest.TestCase):
             with self.subTest(requests=requests):
                 self.assertEqual(plan(8, 8, requests), row)
 
-    def test_tp8_plain_decode_unchanged(self):
+    def test_tp8_plain_decode(self):
+        # Grouped batches run the claimed work list (no unit-table kernel); the join
+        # and routing release are unchanged.
         for rows in range(1, 65):
             with self.subTest(rows=rows):
                 early, grouped, release, join, gated = plan(8, 1, rows)[1:]
                 self.assertEqual(early, rows <= 2)
-                self.assertEqual(grouped, 9 <= rows <= 32)
-                self.assertEqual(release, 9 <= rows <= 16)
+                self.assertFalse(grouped)
+                self.assertFalse(release)
                 self.assertEqual(join, not 9 <= rows <= 16)
                 self.assertFalse(gated)
+                self.assertEqual(experts_runtime.claimed_pairs(8, rows), 2 * (rows > 8))
 
     def test_tp16_unchanged(self):
         for q in (1, 5, 8):
