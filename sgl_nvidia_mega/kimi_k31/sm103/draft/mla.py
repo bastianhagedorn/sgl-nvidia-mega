@@ -62,6 +62,12 @@ class DraftMlaQuery(MlaQuery):
             )
         if not interleave:
             raise NotImplementedError("neox RoPE halves straddle the cluster's CTAs")
+        if self.tokens > self.max_tile:
+            self.tokens = self.max_tile
+            self.grid = (self.cluster, heads, (batch + self.tokens - 1) // self.tokens)
+
+    # Requests per CTA tile at most (tests lower it to compare tilings bit for bit).
+    max_tile = 64
 
     @cute.jit
     def rotate(self, args, qpe, tok0, part, head, qsi, tid):
@@ -76,7 +82,7 @@ class DraftMlaQuery(MlaQuery):
                 d = p - 128
                 pos = Int32(positions[tok0 + t])
                 cos, sin = cos_sin[pos, d // 2], cos_sin[pos, ROPE // 2 + d // 2]
-                x1, x2 = qpe[t, d], qpe[t, d + 1]
+                x1, x2 = Float32(qpe[t, d]), Float32(qpe[t, d + 1])
                 output[tok0 + t, head, 512 + d] = fp8_bits((x1 * cos - x2 * sin) * qsi)
                 output[tok0 + t, head, 513 + d] = fp8_bits((x2 * cos + x1 * sin) * qsi)
 
@@ -153,7 +159,9 @@ class DraftMlaQuery(MlaQuery):
         uk = alloc(smem, BFloat16, (128, L + 8), 128)  # 144 B rows for ldmatrix
         qa = alloc(smem, BFloat16, 1536)
         ss = alloc(smem, Float32, (8, 2))
-        qpe = alloc(smem, Float32, (T, ROPE))  # this CTA's q_pe rows, before RoPE
+        # This CTA's q_pe rows before RoPE: BF16-rounded values (Q_B's BF16 output), so
+        # BF16 storage is exact and keeps a 64-request tile within shared memory.
+        qpe = alloc(smem, BFloat16, (T, ROPE))
         barq = smem.allocate(cutlass.Uint64, 8)
         # After the Q_B MMAs the x rows hold the split-K partials, then our nope rows
         # and the six producers' (peers write them only after our cluster arrival).
@@ -260,7 +268,7 @@ class DraftMlaQuery(MlaQuery):
             if p < 128:
                 qblk[t, r] = BFloat16(value)
             elif self.live(tok0 + t):
-                qpe[t, p - 128] = value
+                qpe[t, p - 128] = BFloat16(value)
         cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_threads()
         self.rotate(args, qpe, tok0, part, head, qsi, tid)

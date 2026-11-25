@@ -2,7 +2,7 @@
 
 | GPU | Tensor parallel | Coverage |
 | --- | --- | --- |
-| GB300 (SM103); 148-SM B300 (SM103) and B200/GB200 (SM100) with `sm148` | 16 (one NVLink domain); 8 | DFlash target verify steps of 8 rows a request (7 drafted tokens and the anchor) at 1 to 8 requests, without DCP or with DCP equal to TP, also as the decode role of a PD-disaggregated deployment; the DFlash2 draft decoder layers at one request. Served and measured end to end at TP16, one request; on GB200 (TP16 over four trays, `sm148`) served and measured end to end at one to four requests |
+| GB300 (SM103); 148-SM B300 (SM103) and B200/GB200 (SM100) with `sm148` | 16 (one NVLink domain); 8 | DFlash target verify steps of 8 rows a request (7 drafted tokens and the anchor) at 1 to 8 requests, without DCP or with DCP equal to TP, also as the decode role of a PD-disaggregated deployment; the DFlash2 draft decoder layers at one request; the DFlash2 Domino (corrector) draft's decoder layers at TP8 or TP16, any DFlash block size, one to eight requests. Served and measured end to end at TP16, one request; on GB200 (TP16 over four trays, `sm148`) served and measured end to end at one to four requests |
 
 The Kimi K3.1 megakernel (`sgl_nvidia_mega/kimi_k31`) runs the DFlash target verify
 step and the DFlash2 draft's decoder layers. It needs an SGLang with the Kimi K3.1
@@ -47,3 +47,18 @@ the whole block's rollout runs as one CuTe launch, one 8-CTA cluster per request
 instead of ~30 launches per slot. The rollout's arithmetic is SGLang's with its own
 summation order (tolerance numerics); a setup either kernel does not serve keeps
 SGLang's head or rollout, logged once on TP rank 0.
+
+The Domino draft's five sliding-window MLA decoder layers run on the megakernel chain
+(`kimi_k31/draft/domino.py`, `sm103/draft/layers.py`) at every draft-graph width of
+whole blocks of up to eight requests: the conv projections, the o-projection and down
+projection with their all-reduce, residual add and RMSNorm (a tiled producer and the
+target's all-reduce consumer on multicast mailboxes), gate_up, and the attention's
+fused_a, query (with the block's KV insert) and W_UV. The attention core stays SGLang's
+rank-local window MLA, on the megakernel's FP8 query, when the draft attention is
+rank-local: without DCP, or with an SGLang that runs the draft's window attention
+rank-local over a replicated draft pool under DCP. With DCP-sharded draft KV (or a pool
+that is not plain FP8 MLA) the chain runs SGLang's whole MLA sublayer as its attention,
+logged once with the reason: the MK attention around SGLang's DCP query all-gather and
+LSE combine measured no gain. Numerics are tolerance (the side-1 conv on each rank's
+partial, the all-reduce's rank-order sum, the query's own accumulation order before its
+FP8 rounding).
