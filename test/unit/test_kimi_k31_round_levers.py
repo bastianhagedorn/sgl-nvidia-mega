@@ -228,6 +228,9 @@ class K31DFlashRoundPlanStream(K31DFlashRoundLevers):
             load_batch=lambda fb: log("draft_load_batch"),
         )
         self.bindings["draft_model_runner"].decode_cuda_graph_runner = graph_runner
+        # SGLang kept the draft runner's graph inputs private (plans_verify_beside_draft)
+        self.assertTrue(runtime.plans_verify_beside_draft)
+        self.bindings["draft_model_runner"].private_graph_inputs = True
         marked = []
         patches = [
             patch.object(torch.cuda, "current_stream", lambda device=None: current[-1]),
@@ -267,3 +270,66 @@ class K31DFlashRoundPlanStream(K31DFlashRoundLevers):
             ],
         )
         self.assertIsNotNone(runtime._planned_prev)
+
+
+class K31DFlashRoundPlanStreamSharedInputs(K31DFlashRoundPlanStream):
+    """An SGLang that does not keep the draft runner's inputs private: the verify
+    stays where it was (after the draft graph), only the draft is planned."""
+
+    vars().update(
+        {name: None for name in dir(K31DFlashRoundPlanStream) if name.startswith("test_")}
+    )
+
+    def test_only_the_draft_is_planned(self):
+        log = self.calls.append
+        runtime = self._runtime()
+        main = _FakeStream(log, "main")
+        runtime._plan_stream = _FakeStream(log, "plan")
+        current = [main]
+
+        @contextlib.contextmanager
+        def on(stream):
+            log(("on", stream.name))
+            current.append(stream)
+            try:
+                yield
+            finally:
+                current.pop()
+                log(("off", stream.name))
+
+        self.bindings["draft_model_runner"].decode_cuda_graph_runner = types.SimpleNamespace(
+            can_run_graph=lambda fb: True, load_batch=lambda fb: log("draft_load_batch")
+        )
+        patches = [
+            patch.object(torch.cuda, "current_stream", lambda device=None: current[-1]),
+            patch.object(torch.cuda, "stream", on),
+            patch.object(torch.cuda, "Event", _FakeEvent),
+            patch.object(
+                self.rt,
+                "ForwardBatch",
+                lambda **kw: log("forward_batch")
+                or types.SimpleNamespace(mark_forward_metadata_ready=lambda: None, **kw),
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        _FakeEvent.count = 0
+        del self.calls[:]
+        self._round(runtime, self._batch(need_top_p_sampling=True))
+        calls = self.calls
+        start = calls.index(("wait_stream", "plan", "main"))
+        self.assertEqual(
+            calls[start : calls.index("verify") + 1],
+            [
+                ("wait_stream", "plan", "main"),
+                ("on", "plan"),
+                "draft_load_batch",
+                ("off", "plan"),
+                "stage_sglang_sampler",
+                ("wait_event", "main", "event1"),
+                "draft_forward",
+                "prepare_verify",
+                "verify",
+            ],
+        )

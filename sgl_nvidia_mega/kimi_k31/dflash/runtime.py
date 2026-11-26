@@ -188,8 +188,14 @@ SGLANG_READS = {
 }
 # SGLang's rank-local draft window ring, bound only where SGLang has it
 # (DFLASH_WINDOW_RING_BINDINGS); test/unit/test_contract.py pins it where present.
+# R4-D: an SGLang that keeps a draft runner's graph inputs private where the runtime
+# plans the verify beside the draft graph marks the runner (its process-wide input
+# pool shares them with the target's same-width verify inputs otherwise).
 SGLANG_OPTIONAL_READS = {
     "srt/speculative/dflash_draft_window_ring.py": ("fill_new_requests", "block_locs"),
+    "srt/model_executor/runner/decode_cuda_graph_runner*.py": (
+        '"private_graph_inputs"',
+    ),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
 # its digest must match. _plain_deferral_refused, _arm_plain_deferral and
@@ -276,6 +282,18 @@ ROUND_LEVERS = ("R4C", "R4D")
 def _lever(name: str) -> bool:
     value = os.environ.get(f"SGLANG_NVIDIA_MEGAKERNEL_{name}", "1").strip().lower()
     return value not in ("0", "false", "off", "no")
+
+
+def _plan_mode() -> frozenset:
+    """R4D's parts (bisect switch): "draft" plans the draft forward, "verify" the
+    verify beside the draft graph, "verify_early" the verify before the draft graph;
+    "1" is draft + verify."""
+    value = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_R4D", "1").strip().lower()
+    if value in ("0", "false", "off", "no"):
+        return frozenset()
+    if value in ("1", "true", "on", "yes"):
+        return frozenset({"draft", "verify"})
+    return frozenset(value.replace("+", ",").split(","))
 
 
 class _DraftBlock(NamedTuple):
@@ -384,6 +402,7 @@ class K31DFlashRuntime:
         self._aux_store = None
         self._plan_stream = None
         self._planned_prev = None
+        self._plan_parts = _plan_mode()
         # Why no round runs here; draft_sampler clears it once it picks the phases.
         self._stock_reason = (
             "no draft cuda graph (the worker asks for the draft sampler only when it "
@@ -596,7 +615,11 @@ class K31DFlashRuntime:
                 self._aux_project = pull("aux_project")
                 self._aux_store = pull("aux_store")
         # The plan stream orders the planned work against the round's CUDA streams.
-        if self._levers["R4D"] and torch.device(self.device).type == "cuda":
+        if (
+            self._levers["R4D"]
+            and self._plan_parts
+            and torch.device(self.device).type == "cuda"
+        ):
             self._plan_stream = torch.cuda.Stream(device=self.device)
         self._commit_state = (
             self._commit_on_megakernel
@@ -640,7 +663,7 @@ class K31DFlashRuntime:
                 "DFLASH round levers: R4C aux split around the accept=%s, R4D plan "
                 "stream=%s (switches %s)",
                 self._aux_project is not None,
-                self._plan_stream is not None,
+                sorted(self._plan_parts) if self._plan_stream is not None else False,
                 " ".join(f"{k}={int(v)}" for k, v in self._levers.items()),
             )
         if corrector_why and self._target_tp_rank == 0:
@@ -1045,6 +1068,13 @@ class K31DFlashRuntime:
             draft_tokens[:, 1:].copy_(draft_next)
         return selector_sample
 
+    @property
+    def plans_verify_beside_draft(self) -> bool:
+        """Read by SGLang before the draft graph captures: the verify's inputs are
+        filled while the draft graph replays (R4-D), so the draft runner must keep
+        its graph inputs out of the process-wide input-buffer pool."""
+        return self._plan_stream is not None and "verify" in self._plan_parts
+
     def _plan_round(self, batch, block: _DraftBlock) -> tuple:
         """The draft's and the verify's forward metadata and graph inputs, planned on
         the plan stream behind the block's preparation: (the draft's ready event or
@@ -1058,17 +1088,27 @@ class K31DFlashRuntime:
         # before this point, so the plan stream may reuse their memory past the wait.
         self._planned_prev = None
         plan.wait_stream(current)
-        draft_ready = None
+        draft_ready, planned_verify = None, None
+        parts = self._plan_parts
+        if not getattr(self._draft_runner, "private_graph_inputs", False):
+            # The draft graph reads the verify's pooled inputs: plan the draft only.
+            parts = parts & {"draft"}
         with torch.cuda.stream(plan):
             fb = block.forward_batch
             runner = self._draft_runner.decode_cuda_graph_runner
-            if runner is not None and runner.can_run_graph(fb):
+            if "draft" in parts and runner is not None and runner.can_run_graph(fb):
                 with draft_tp_context(self._draft_parallel_layout):
                     runner.load_batch(fb)
                 fb.mark_forward_metadata_ready()
+                if "verify_early" not in parts:
+                    draft_ready = torch.cuda.Event()
+                    draft_ready.record(plan)
+            if "verify" in parts or "verify_early" in parts:
+                planned_verify = self._prepare_verify(batch, block)
+            if "verify_early" in parts:
+                # The draft replay waits for the whole plan.
                 draft_ready = torch.cuda.Event()
                 draft_ready.record(plan)
-            planned_verify = self._prepare_verify(batch, block)
         return draft_ready, planned_verify
 
     def _verify(self, batch, block: _DraftBlock, planned=None) -> tuple:
