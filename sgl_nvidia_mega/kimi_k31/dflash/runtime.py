@@ -646,7 +646,10 @@ class K31DFlashRuntime:
                     draft += " (transformer corrector)"
                 else:
                     head_on = "mk" if corrector_mk._head is not None else "sglang"
-                    draft += f" (transformer corrector, rollout=mk, pool head={head_on})"
+                    rollout = "mk"
+                    if corrector_mk.rollout_max_bs < max(served):
+                        rollout = f"mk up to batch {corrector_mk.rollout_max_bs}, else sglang"
+                    draft += f" (transformer corrector, rollout={rollout}, pool head={head_on})"
             if self._ring is not None:
                 draft += " (draft KV ring)"
             if self._window_ring is not None:

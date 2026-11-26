@@ -293,7 +293,6 @@ class MegakernelCorrectorSampler(unittest.TestCase):
         cases = {
             "1 uncorrected draft slots": dict(unary=1),
             "no candidate pool": dict(pool=4096),
-            "batch 32": dict(max_bs=32),
         }
         for what, change in cases.items():
             with self.subTest(what=what):
@@ -304,6 +303,33 @@ class MegakernelCorrectorSampler(unittest.TestCase):
                 self.assertIsNone(sampler)
                 self.assertTrue(any(what in r for r in why), why)
         self.assertEqual(_FakeRollout.built, [])  # nothing is built for a refused setup
+
+
+    def test_larger_draft_graphs_keep_sglangs_rollout(self):
+        """Graphs up to 32 requests: the rollout serves the sizes whose clusters fit one
+        wave (160 SMs on CPU: 20 x 8 CTAs) and hands larger captured sizes to SGLang's
+        capture hook, instead of refusing every size."""
+        stock = _tiny_stock(max_bs=32)
+        hooked = []
+        stock.capture_hook = lambda *a: hooked.append(a)
+        sampler, why, _ = self.mod.build_corrector_sampler(
+            lambda max_bs: stock, graph_bs=range(1, 33)
+        )
+        self.assertEqual(why, [])
+        self.assertEqual(sampler.rollout_max_bs, 20)
+        self.assertEqual(self.mod.rollout_batch_sizes(stock, [1, 19, 20, 21, 32]), [1, 19, 20])
+        (kw,) = _FakeRollout.built
+        out = types.SimpleNamespace(hidden_states=torch.zeros((21 * 5, 64), dtype=torch.bfloat16))
+        sampler.capture_hook("runner", out, "fb", 21 * 5)
+        self.assertEqual(hooked, [("runner", out, "fb", 21 * 5)])
+
+    def test_no_served_size_refuses(self):
+        stock = _tiny_stock(max_bs=32)
+        sampler, why, _ = self.mod.build_corrector_sampler(
+            lambda max_bs: stock, graph_bs=[24, 32]
+        )
+        self.assertIsNone(sampler)
+        self.assertTrue(any("batch 32" in r for r in why), why)
 
 
 class K31DFlashRuntimeCorrectorRollout(K31DFlashRuntimeCorrectorDraft):

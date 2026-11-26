@@ -36,6 +36,7 @@ import torch
 import torch.nn.functional as F
 from sglang.srt.speculative.domino_utils import corrector_unary_scores
 
+from ..sm103.draft.corrector_cluster import CTAS as ROLLOUT_CTAS
 from ..sm103.draft.corrector_cluster import ClusterRollout
 from .head import CorrectorPoolHead
 
@@ -84,6 +85,20 @@ SGLANG_READS = {
     ),
 }
 
+def _sms(stock: Any) -> int:
+    return (
+        torch.cuda.get_device_properties(stock.out.device).multi_processor_count
+        if stock.out.is_cuda
+        else 160
+    )
+
+
+def rollout_batch_sizes(stock: Any, graph_bs) -> list[int]:
+    """The captured draft-graph sizes the rollout serves: one CTAS-CTA cluster per
+    request in one wave. Larger captured sizes keep SGLang's rollout in their graphs."""
+    return sorted(int(b) for b in graph_bs if int(b) * ROLLOUT_CTAS <= _sms(stock))
+
+
 def rollout_refusals(stock: Any, *, graph_bs) -> list[str]:
     """Why the megakernel rollout cannot run this corrector draft's captured graphs."""
     corrector = stock.corrector
@@ -106,9 +121,7 @@ def rollout_refusals(stock: Any, *, graph_bs) -> list[str]:
         window=int(corrector.context_window),
         emb=int(stock.embed_proj[0].weight.shape[0]),
         max_bs=max(graph_bs),
-        sms=torch.cuda.get_device_properties(stock.out.device).multi_processor_count
-        if stock.out.is_cuda
-        else 160,
+        sms=_sms(stock),
     )
     return reasons
 
@@ -116,8 +129,15 @@ def rollout_refusals(stock: Any, *, graph_bs) -> list[str]:
 class MegakernelCorrectorDraftSampler:
     """SGLang's corrector sampler with the megakernel rollout inside the draft graph."""
 
-    def __init__(self, stock: Any, head: Optional[CorrectorPoolHead] = None):
+    def __init__(
+        self,
+        stock: Any,
+        head: Optional[CorrectorPoolHead] = None,
+        rollout_max_bs: Optional[int] = None,
+    ):
         self._stock = stock
+        # Draft graphs above this size run SGLang's rollout (its capture hook).
+        self.rollout_max_bs = int(stock.max_bs if rollout_max_bs is None else rollout_max_bs)
         # The candidate pool on one NVLink hop, or None: SGLang's head (its collectives).
         self._head = head
         corrector = stock.corrector
@@ -220,6 +240,9 @@ class MegakernelCorrectorDraftSampler:
         if self._prep_stream is None or not torch.cuda.is_current_stream_capturing():
             return
         bs = int(forward_batch.input_ids.shape[0]) // self.block_size
+        if bs > self.rollout_max_bs:
+            # SGLang's rollout serves this captured size (capture_hook): nothing staged.
+            return
         self._prep_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._prep_stream):
             self._stage(forward_batch, bs)
@@ -228,10 +251,14 @@ class MegakernelCorrectorDraftSampler:
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         """Draft graph tail hook: the block's proposals (and, sampled, each slot's q over
         the pool) into ``out`` / ``candidate_out`` / ``q_out``."""
-        del runner, num_tokens
         stock = self._stock
         block, slots, pool = self.block_size, self.slots, self.pool
         bs = out.hidden_states.shape[0] // block
+        if bs > self.rollout_max_bs:
+            # One cluster per request would not fit one wave: SGLang's rollout and
+            # head for this captured size (decided at capture, the same on every rank).
+            return stock.capture_hook(runner, out, forward_batch, num_tokens)
+        del runner, num_tokens
         hidden = out.hidden_states.view(bs, block, -1)[:, 1:]
         main = torch.cuda.current_stream() if self._proj_stream is not None else None
         staged, self._staged_bs = self._staged_bs == bs, None
@@ -307,7 +334,8 @@ def build_corrector_sampler(
     None, and why not; then why its head stays SGLang's (empty: the one-hop pool head).
     Collective (the head's rendezvous); every decision is the same on every rank."""
     stock = build_stock(max_bs=max(graph_bs))
-    reasons = rollout_refusals(stock, graph_bs=graph_bs)
+    served = rollout_batch_sizes(stock, graph_bs)
+    reasons = rollout_refusals(stock, graph_bs=served or graph_bs)
     if reasons:
         return None, reasons, []
     head, head_why = CorrectorPoolHead.build(
@@ -316,7 +344,7 @@ def build_corrector_sampler(
         vocab_size=stock.vocab_size,
         pool=min(int(stock.candidate_pool_size), int(stock.vocab_size)),
         slots=int(stock.block_size) - 1,
-        max_bs=max(graph_bs),
-        graph_bs=tuple(graph_bs) if HEAD_MODE == "splitk" else (),
+        max_bs=max(served),
+        graph_bs=tuple(served) if HEAD_MODE == "splitk" else (),
     )
-    return MegakernelCorrectorDraftSampler(stock, head), [], head_why
+    return MegakernelCorrectorDraftSampler(stock, head, max(served)), [], head_why
