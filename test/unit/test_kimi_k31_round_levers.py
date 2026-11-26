@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+"""The K3.1 DFlash round's round-4 levers on CPU, over the v2-draft round fakes of
+test_kimi_k31_split_merge: SGLang's aux split around the accept (R4-C), the forward
+metadata planned on a plan stream (R4-D). Each is switched by
+SGLANG_NVIDIA_MEGAKERNEL_<lever> (default on) where SGLang binds it."""
+
+import contextlib
+import os
+import sys
+import types
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_kimi_k31_split_merge import K31DFlashRuntimeCorrectorDraft  # noqa: E402
+
+# The corrector draft's sampled round, levers off (test_kimi_k31_split_merge).
+STOCK_ORDER = [
+    "prepare_block",
+    "embed",
+    "compact_lens",
+    "compact_bound",
+    "compact_rebuild",
+    "forward_batch",
+    "bind",
+    "stage_sglang_sampler",
+    "draft_forward",
+    "prepare_verify",
+    "verify",
+    "is_deferred_shard",
+    "gather",
+    "adjust",
+    "sglang_sampled_accept",
+    "rank0_broadcast",
+    "simulate",
+    "kda_commit",
+    "publish",
+    "window_locs",
+    "sglang_aux",
+]
+
+
+class K31DFlashRoundLevers(K31DFlashRuntimeCorrectorDraft):
+    """An SGLang that binds the split aux, its aux on the side stream (the v9mk decode
+    setup)."""
+
+    EXTRA = K31DFlashRuntimeCorrectorDraft.EXTRA | {
+        "aux_project",
+        "aux_store",
+    }
+    vars().update(
+        {
+            name: None
+            for name in dir(K31DFlashRuntimeCorrectorDraft)
+            if name.startswith("test_")
+        }
+    )
+
+    def setUp(self):
+        super().setUp()
+        log = self.calls.append
+        self.bindings["aux_overlap"] = True
+        self.projected, self.stored = [], []
+        self.project_serves = True
+        self.bindings["aux_project"] = lambda **kw: (
+            log("aux_project") or self.projected.append(kw) or self.project_serves
+        )
+        self.bindings["aux_store"] = lambda **kw: (
+            log("aux_store") or self.stored.append(kw)
+        )
+        env = patch.dict(os.environ, {})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _levers(self, **on):
+        for name, value in on.items():
+            os.environ[f"SGLANG_NVIDIA_MEGAKERNEL_{name}"] = "1" if value else "0"
+
+    def test_the_levers_default_on_and_are_logged(self):
+        with self.assertLogs(self.rt.logger, "INFO") as logs:
+            runtime = self._runtime()
+        self.assertEqual(runtime._levers, {"R4C": True, "R4D": True})
+        self.assertIsNotNone(runtime._aux_project)
+        # no plan stream on a CPU device
+        self.assertIsNone(runtime._plan_stream)
+        (line,) = [m for m in logs.output if "round levers" in m]
+        self.assertIn("R4C aux split around the accept=True", line)
+
+    def test_a_sampled_round_projects_beside_the_accept_and_stores_after_it(self):
+        """R4-C: the projection right after the verify, SGLang's sampled accept (which
+        reads the gathered, adjusted logits), the broadcast and the commit, then the
+        store of the committed rows with the corrector's window computed in SGLang's
+        graph."""
+        runtime = self._runtime()
+        del self.calls[:]
+        batch = self._batch(need_top_p_sampling=True)
+        draft_input = batch.spec_info
+        out, published = self._round(runtime, batch)
+        self.assertEqual(
+            self.calls,
+            [
+                "prepare_block",
+                "embed",
+                "compact_lens",
+                "compact_bound",
+                "compact_rebuild",
+                "forward_batch",
+                "bind",
+                "stage_sglang_sampler",
+                "draft_forward",
+                "prepare_verify",
+                "verify",
+                "aux_project",
+                "is_deferred_shard",
+                "gather",
+                "adjust",
+                "sglang_sampled_accept",
+                "rank0_broadcast",
+                "simulate",
+                "kda_commit",
+                "publish",
+                "aux_store",
+            ],
+        )
+        (proj,) = self.projected
+        self.assertEqual(proj["bs"], 1)
+        self.assertEqual(tuple(proj["positions"].shape), (self.BLOCK,))
+        self.assertEqual(tuple(proj["target_hidden"].shape), (self.BLOCK, 4))
+        (store,) = self.stored
+        self.assertEqual(store["commit_lens"].tolist(), [3])
+        self.assertEqual(store["corrector_req_pool_indices"].tolist(), [0])
+        self.assertEqual(tuple(store["cache_loc_2d"].shape), (1, self.BLOCK))
+        self.assertEqual(self.verify_locs, [])  # computed inside SGLang's store graph
+        del draft_input
+        self.assertEqual(out["side_stream_done"], "aux event")
+        self.assertEqual([t.tolist() for t in published], [[11]])
+
+    def test_switched_off_each_lever_leaves_the_v5mk_round(self):
+        self._levers(R4C=False, R4D=False)
+        runtime = self._runtime()
+        self.assertIsNone(runtime._aux_project)
+        del self.calls[:]
+        self._round(runtime, self._batch(need_top_p_sampling=True))
+        self.assertEqual(self.calls, STOCK_ORDER)
+
+    def test_one_lever_off(self):
+        self._levers(R4C=False)
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch(need_top_p_sampling=True))
+        self.assertNotIn("aux_project", self.calls)
+        self.assertEqual(self.calls[-1], "sglang_aux")
+
+    def test_a_projection_sglang_declines_appends_in_one_piece(self):
+        self.project_serves = False
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch(need_top_p_sampling=True))
+        self.assertEqual(self.calls[-3:], ["publish", "window_locs", "sglang_aux"])
+        self.assertNotIn("aux_store", self.calls)
+
+    def test_without_the_side_stream_there_is_no_split(self):
+        self.bindings["aux_overlap"] = False
+        runtime = self._runtime()
+        self.assertIsNone(runtime._aux_project)
+
+    def test_a_greedy_round_projects_and_stores_too(self):
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch(is_all_greedy=True))
+        self.assertIn("aux_project", self.calls)
+        self.assertEqual(self.calls[-1], "aux_store")
+
+
+class _FakeStream:
+    def __init__(self, log, name):
+        self.log, self.name = log, name
+
+    def wait_stream(self, other):
+        self.log(("wait_stream", self.name, other.name))
+
+    def wait_event(self, event):
+        self.log(("wait_event", self.name, event.name))
+
+
+class _FakeEvent:
+    count = 0
+
+    def __init__(self):
+        _FakeEvent.count += 1
+        self.name = f"event{_FakeEvent.count}"
+
+    def record(self, stream):
+        pass
+
+
+class K31DFlashRoundPlanStream(K31DFlashRoundLevers):
+    """R4-D over fake CUDA streams: the draft's and the verify's metadata are planned
+    on the plan stream behind the block's preparation; the draft replay waits for
+    the draft's, the verify replay for the whole plan."""
+
+    vars().update(
+        {name: None for name in dir(K31DFlashRoundLevers) if name.startswith("test_")}
+    )
+
+    def test_the_round_plans_the_draft_and_the_verify_on_the_plan_stream(self):
+        log = self.calls.append
+        runtime = self._runtime()
+        main = _FakeStream(log, "main")
+        plan = runtime._plan_stream = _FakeStream(log, "plan")
+        current = [main]
+
+        @contextlib.contextmanager
+        def on(stream):
+            log(("on", stream.name))
+            current.append(stream)
+            try:
+                yield
+            finally:
+                current.pop()
+                log(("off", stream.name))
+
+        graph_runner = types.SimpleNamespace(
+            can_run_graph=lambda fb: True,
+            load_batch=lambda fb: log("draft_load_batch"),
+        )
+        self.bindings["draft_model_runner"].decode_cuda_graph_runner = graph_runner
+        marked = []
+        patches = [
+            patch.object(torch.cuda, "current_stream", lambda device=None: current[-1]),
+            patch.object(torch.cuda, "stream", on),
+            patch.object(torch.cuda, "Event", _FakeEvent),
+            patch.object(
+                self.rt,
+                "ForwardBatch",
+                lambda **kw: log("forward_batch")
+                or types.SimpleNamespace(
+                    mark_forward_metadata_ready=lambda: marked.append(1), **kw
+                ),
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        _FakeEvent.count = 0
+        del self.calls[:]
+        self._round(runtime, self._batch(need_top_p_sampling=True))
+        self.assertEqual(marked, [1])
+        calls = self.calls
+        start = calls.index(("wait_stream", "plan", "main"))
+        self.assertEqual(
+            calls[start : calls.index("verify") + 1],
+            [
+                ("wait_stream", "plan", "main"),
+                ("on", "plan"),
+                "draft_load_batch",
+                "prepare_verify",
+                ("off", "plan"),
+                "stage_sglang_sampler",
+                ("wait_event", "main", "event1"),
+                "draft_forward",
+                ("wait_stream", "main", "plan"),
+                "verify",
+            ],
+        )
+        self.assertIsNotNone(runtime._planned_prev)

@@ -548,6 +548,7 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
         "DFLASH_CORRECTOR_SAMPLER_BINDINGS",
         "DFLASH_RING_BINDINGS",
         "DFLASH_WINDOW_RING_BINDINGS",
+        "DFLASH_SPLIT_AUX_BINDINGS",
     ):
         names = _strings(_assigned(runtime, group))
         bound = names & offered
