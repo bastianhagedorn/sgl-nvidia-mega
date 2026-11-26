@@ -4,6 +4,7 @@
 refusals), what its sampler wraps of SGLang's, and how the K3.1 DFlash runtime picks it.
 The rollout's numerics against SGLang's are a CUDA case (skipped on CPU)."""
 
+import os
 import types
 import unittest
 from unittest.mock import patch
@@ -412,6 +413,107 @@ class CorrectorRolloutNumerics(unittest.TestCase):
         # Declared tolerance: a pick may differ only where two corrected scores are
         # within a BF16 rounding (rare on random inputs); slot 0 has no rollout history.
         self.assertTrue(torch.equal(out.view(bs, slots)[:, 0], ref[:, 0]))
+
+
+class CorrectorRolloutKernelChoice(unittest.TestCase):
+    """SGLANG_NVIDIA_MEGAKERNEL_R4F (an A/B switch while R4-F is measured) picks the
+    latency-hidden rollout kernel by default and the previous one at "0"; the build's
+    compile is mocked (it needs the CUDA toolchain)."""
+
+    def setUp(self):
+        try:
+            from sgl_nvidia_mega.kimi_k31.sm103.draft import corrector_cluster
+        except ImportError as e:  # no CuTe DSL on this runner
+            self.skipTest(f"no rollout module: {e}")
+        self.cc = corrector_cluster
+
+    def _kernel(self, value):
+        with patch.dict(os.environ):
+            os.environ.pop("SGLANG_NVIDIA_MEGAKERNEL_R4F", None)
+            if value is not None:
+                os.environ["SGLANG_NVIDIA_MEGAKERNEL_R4F"] = value
+            hidden = self.cc.r4f_enabled()
+        with patch.object(self.cc.cute, "compile", side_effect=lambda kernel, *args: kernel):
+            return self.cc.compile_rollout.__wrapped__(
+                256, 4, 2, 7, 256, 256, 2048, True, 4096, hidden=hidden
+            )
+
+    def test_the_latency_hidden_kernel_is_the_default(self):
+        self.assertIs(type(self._kernel(None)), self.cc.ClusterRolloutKernelR4F)
+        self.assertIs(type(self._kernel("1")), self.cc.ClusterRolloutKernelR4F)
+
+    def test_zero_builds_the_previous_kernel(self):
+        self.assertIs(type(self._kernel("0")), self.cc.ClusterRolloutKernel)
+
+    def test_both_kernels_run_the_same_shapes(self):
+        new, old = self._kernel(None), self._kernel("0")
+        for name in ("W", "H", "HD", "L", "S", "E", "WIN", "POOL", "sampled"):
+            self.assertEqual(getattr(new, name), getattr(old, name), name)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "the rollout kernels need CUDA")
+class CorrectorRolloutKernelParity(unittest.TestCase):
+    """GPU: the latency-hidden rollout (R4-F) proposes the same tokens and writes the same
+    q, bit for bit, as the previous kernel, greedy and sampled (a partially filled
+    window, a greedy request inside a sampled batch), K4 and K7 block sizes."""
+
+    def test_tokens_and_q_are_bitwise_equal(self):
+        from sglang.srt.speculative.domino_corrector import TransformerCorrector
+
+        from sgl_nvidia_mega.kimi_k31.sm103.draft.corrector_cluster import ClusterRollout
+
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        hidden, width, vocab, pool = 512, 256, 4096, 2048
+        corr = TransformerCorrector(
+            hidden, {"d_model": width, "heads": 4, "layers": 2, "context_window": 256}, 1e-5
+        ).to(dev, torch.bfloat16)
+        proj = nn.Sequential(
+            nn.Linear(hidden + width, 256, bias=False), nn.SiLU(),
+            nn.Linear(256, vocab, bias=False),
+        ).to(dev, torch.bfloat16)
+        tokens = torch.randn((vocab, width), device=dev).to(torch.bfloat16)
+        for slots in (4, 7):
+            for sampled in (False, True):
+                kernels = {}
+                for value in ("0", "1"):
+                    with patch.dict(os.environ, {"SGLANG_NVIDIA_MEGAKERNEL_R4F": value}):
+                        kernels[value] = ClusterRollout(
+                            plan=corr._rollout_plan(slots), corrector=corr, embed_proj=proj,
+                            token_inputs=tokens, slots=slots, pool=pool, sampled=sampled,
+                        )
+                self.assertEqual(kernels["1"].variant, "r4f")
+                self.assertEqual(kernels["0"].variant, "v5mk")
+                for bs in (1, 3):
+                    with self.subTest(slots=slots, sampled=sampled, bs=bs):
+                        h = torch.randn((bs, slots, hidden), device=dev).to(torch.bfloat16)
+                        ctx = corr.project_context(
+                            torch.randn((bs, 256, hidden), device=dev).to(torch.bfloat16)
+                        ).contiguous()
+                        valid = torch.ones((bs, 256), dtype=torch.uint8, device=dev)
+                        valid[:, :37] = 0
+                        greedy = torch.zeros((bs,), dtype=torch.uint8, device=dev)
+                        greedy[-1] = 1
+                        inputs = dict(
+                            anchors=torch.randint(0, vocab, (bs,), device=dev),
+                            hidden_query=corr.input_hidden(h),
+                            hidden_part=nn.functional.linear(h.float(), proj[0].weight.float()[:, :hidden]),
+                            context=ctx, valid=valid,
+                            base=(torch.randn((bs, slots, pool), device=dev) * 2).to(torch.bfloat16),
+                            candidate_ids=torch.stack([torch.randperm(vocab, device=dev)[:pool] for _ in range(bs)]),
+                            noise=torch.empty((slots, bs, pool), device=dev).exponential_() if sampled else None,
+                            temperatures=torch.full((bs,), 0.7, device=dev) if sampled else None,
+                            greedy=greedy if sampled else None,
+                        )
+                        outs = {}
+                        for value, ro in kernels.items():
+                            out = torch.zeros(bs * slots, dtype=torch.int64, device=dev)
+                            q = torch.zeros((bs, slots, pool), device=dev)
+                            ro.run(**inputs, out=out, q_out=q if sampled else None)
+                            outs[value] = (out, q)
+                        torch.cuda.synchronize()
+                        self.assertTrue(torch.equal(outs["0"][0], outs["1"][0]))
+                        self.assertTrue(torch.equal(outs["0"][1], outs["1"][1]))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "the pool head's selects need CUDA")
