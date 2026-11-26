@@ -93,6 +93,7 @@ from .commit import KdaCommit
 from .corrector import MegakernelCorrectorDraftSampler, build_corrector_sampler
 from .protocol import DRAFT_CHAINS, NO_DRAFT_CHAIN, offered
 from .sampler import MegakernelSelectorDraftSampler
+from .topp_accept import TopPAcceptPhase
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -447,6 +448,22 @@ class K31DFlashRuntime:
         self._broadcast = (
             built.rank0_broadcast
             if self._stock and built.prepare_rank0_broadcast()
+            else None
+        )
+        # SGLang's sampled accept (top-p, block verification, a corrector's pool) on the megakernel's top-p
+        # kernel where it serves (topp_accept.py), built here; None: SGLang's.
+        target_lp = self._target_logits_processor
+        self._topp_accept = (
+            TopPAcceptPhase.build(
+                device=self.device,
+                vocab=int(target_lp.vocab_size),
+                block_size=int(self.block_size),
+                max_bs=lambda: max(get_exec().graph.cuda_graph_config.decode.bs),
+                block_verification=self._block_verification,
+                seed=int(torch.initial_seed()),
+                tp_rank=self._target_tp_rank,
+            )
+            if self._stock and target_lp is not None
             else None
         )
 
@@ -1243,14 +1260,27 @@ class K31DFlashRuntime:
                 draft_tokens=draft_tokens,
                 has_custom_logit_processor=sampling_info.has_custom_logit_processor,
             )
-            accept_len, bonus, _ = self._stock_sampled_accept(
-                candidates=draft_tokens,
-                next_token_logits=shard,
-                candidate_ids=selector_candidate_ids,
-                q_rows=selector_q_rows,
-                sampling_info=sampling_info,
-                draft_input=block.draft_input,
-            )
+            topp = self._topp_accept
+            if topp is not None and topp.serves(
+                sampling_info, shard, selector_candidate_ids, selector_q_rows, bs=bs
+            ):
+                # The same accept in one launch on the gathered logits (topp_accept.py).
+                accept_len, bonus = topp.run(
+                    logits=shard,
+                    sampling_info=sampling_info,
+                    candidates=draft_tokens,
+                    candidate_ids=selector_candidate_ids,
+                    q_rows=selector_q_rows,
+                )
+            else:
+                accept_len, bonus, _ = self._stock_sampled_accept(
+                    candidates=draft_tokens,
+                    next_token_logits=shard,
+                    candidate_ids=selector_candidate_ids,
+                    q_rows=selector_q_rows,
+                    sampling_info=sampling_info,
+                    draft_input=block.draft_input,
+                )
             # Rank 0's decision on every rank (in place), one multicast hop.
             if self._broadcast is not None:
                 self._broadcast(accept_len, bonus)
