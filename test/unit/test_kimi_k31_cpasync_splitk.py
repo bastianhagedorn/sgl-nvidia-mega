@@ -45,6 +45,13 @@ class CpAsyncDispatch(unittest.TestCase):
         self.assertEqual(self._prepared("mla").cpasync_rows, 8)
         self.assertEqual(self._prepared("kda").cpasync_rows, 5)
 
+    def test_coschedule_mode(self):
+        os.environ["SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK"] = "2"
+        importlib.reload(projection)
+        self.assertTrue(projection.CPASYNC and projection.CPASYNC_COSCHEDULE)
+        self.assertEqual(projection.CPASYNC_ROWS, {"mla": 8, "kda": 8})
+        self.assertEqual(projection.CPASYNC_LATE_CTAS_PER_ROW, 0)
+
     def test_switch_off(self):
         os.environ["SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK"] = "0"
         importlib.reload(projection)
