@@ -42,9 +42,15 @@ A transformer-corrector draft (sgl-project/sglang#52165, e.g. the Domino project
 its draft CUDA graph the DFlash runtime replaces the corrector's head and rollout when
 SGLang binds `corrector_sampler`. The block's candidate pool is selected on one NVLink
 multimem all-gather of each rank's top candidates (two CuTe cluster selects, the same
-pool set and base logits as SGLang's NCCL path, ties at the pool's boundary aside), and
-the whole block's rollout runs as one CuTe launch, one 8-CTA cluster per request,
-instead of ~30 launches per slot. The rollout's arithmetic is SGLang's with its own
+pool set and base logits as SGLang's NCCL path, ties at the pool's boundary aside); the
+shard's lm_head GEMM before them runs on the megakernel's split-K projection over the
+block's rows (one N tile, the weight read once; up to 40 rows, wider batches keep
+cuBLAS, which measured faster at 64), with its own FP32 summation order before each
+logit's BF16 rounding. The whole block's rollout runs as one CuTe launch, one 8-CTA
+cluster per request, instead of ~30 launches per slot: a rolled layer loop, context keys
+and values staged in shared memory once, split cluster barriers, and each CTA computing
+its own head's cross query (one cluster barrier fewer per layer), bitwise equal to the
+first cluster kernel. The rollout's arithmetic is SGLang's with its own
 summation order (tolerance numerics); a setup either kernel does not serve keeps
 SGLang's head or rollout, logged once on TP rank 0.
 
@@ -53,10 +59,13 @@ The Domino draft's five sliding-window MLA decoder layers run on the megakernel 
 whole blocks of up to eight requests (at TP8 up to 40 rows; wider draft graphs keep
 SGLang's layers, where its GEMMs and two-shot all-reduce measured faster): the conv projections, the o-projection and down
 projection with their all-reduce, residual add and RMSNorm (a tiled producer and the
-target's all-reduce consumer on multicast mailboxes), gate_up, and the attention's
+target's all-reduce consumer on multicast mailboxes, sized to the widest served batch
+with one parity), gate_up, and the attention's
 fused_a, query (with the block's KV insert) and W_UV. The attention core stays SGLang's
-rank-local window MLA, on the megakernel's FP8 query, when the draft attention is
-rank-local: without DCP, or with an SGLang that runs the draft's window attention
+rank-local window MLA, on the megakernel's FP8 query (written in place into the chain's
+latent through the backend's `forward_window_latent` where SGLang has it: the same
+trtllm-gen decode without the LSE, zero-key fixup and output copy a rank-local window
+does not need), when the draft attention is rank-local: without DCP, or with an SGLang that runs the draft's window attention
 rank-local under DCP (over its rank-local window ring next to the DCP-sharded draft
 pool, which the DFlash runtime fills and writes the draft block into, or over a
 replicated draft pool). With DCP-sharded draft KV (or a pool
@@ -71,5 +80,10 @@ the candidate-pool head and the rollout) is one draft CUDA graph per batch size.
 it, the rollout's inputs that the layers do not produce (the block anchors, the
 corrector's context window and its validity, each slot's noise) are staged on a forked
 stream from the graph's head, beside the layers, and the corrector's two input
-projections run on a second forked stream beside the pool head. Both are bitwise-neutral
-(the same ops in the same order, only on other streams).
+projections run on a second forked stream after the pool head's lm_head GEMM, beside its
+latency-bound selections and all-gather. Both are bitwise-neutral (the same ops in the
+same order, only on other streams).
+
+At TP8 the routed experts of 5 to 7 verify rows (one request at 4 or 5-6 draft tokens)
+copy the MXFP8 plan the routing kernel writes, as at 8 rows, instead of every CTA
+quantizing the FP32 rows (the same bytes; sgl-project/sgl-nvidia-mega#99).
