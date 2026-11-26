@@ -50,7 +50,8 @@ SGLang's head or rollout, logged once on TP rank 0.
 
 The Domino draft's five sliding-window MLA decoder layers run on the megakernel chain
 (`kimi_k31/draft/domino.py`, `sm103/draft/layers.py`) at every draft-graph width of
-whole blocks of up to eight requests: the conv projections, the o-projection and down
+whole blocks of up to eight requests (at TP8 up to 40 rows; wider draft graphs keep
+SGLang's layers, where its GEMMs and two-shot all-reduce measured faster): the conv projections, the o-projection and down
 projection with their all-reduce, residual add and RMSNorm (a tiled producer and the
 target's all-reduce consumer on multicast mailboxes), gate_up, and the attention's
 fused_a, query (with the block's KV insert) and W_UV. The attention core stays SGLang's

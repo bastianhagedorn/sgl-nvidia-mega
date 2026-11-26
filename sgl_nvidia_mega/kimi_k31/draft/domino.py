@@ -118,6 +118,13 @@ SGLANG_READS = {
 logger = logging.getLogger(__name__)
 
 MAX_REQUESTS = 8  # B1..8 (the target's verify coverage)
+# The widest draft batch (rows) the chain serves, per TP; wider draft graphs keep SGLang's
+# layers. The chain's hops run one producer pass per 8-token tile and a 7-CTA consumer
+# cluster per row, so they grow with rows faster than SGLang's GEMM + two-shot all-reduce.
+# GB300 TP8/DCP8 (~100k context, golden AL, same-node step p50 vs SGLang's layers over the
+# window ring): 40 rows (K4 x 8) -0.44..-0.62 ms; 64 rows (K7 x 8) +0.05..+0.63 ms (three
+# pairs); 32 rows: draft graph -280 us (nsys). 48 and 56 rows were not measured.
+MAX_CHAIN_ROWS = {8: 40}
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -146,15 +153,16 @@ class _NoOproj(torch.nn.Module):
         return x, None
 
 
-def chain_widths(widths, block, max_requests=MAX_REQUESTS):
+def chain_widths(widths, block, max_requests=MAX_REQUESTS, tp=None):
     """The batch widths (rows) the chain builds: ``widths`` rows of whole blocks of up to
-    ``max_requests`` requests, within the mailbox cap."""
+    ``max_requests`` requests, within the mailbox cap and the TP's measured row cap."""
     from sgl_nvidia_mega.kimi_k31.sm103.draft.layers import MAX_ROWS
 
+    cap = min(MAX_ROWS, MAX_CHAIN_ROWS.get(tp, MAX_ROWS))
     return tuple(
         rows
         for rows in widths
-        if rows % block == 0 and rows // block <= max_requests and rows <= MAX_ROWS
+        if rows % block == 0 and rows // block <= max_requests and rows <= cap
     )
 
 
@@ -233,7 +241,7 @@ class DominoDraftLayers:
         group = get_tp_group()
         self.model = model
         block = int(ctx.tokens_per_request)
-        widths = chain_widths(tuple(ctx.widths), block)
+        widths = chain_widths(tuple(ctx.widths), block, tp=group.world_size)
         self.block, self._layers = block, len(model.layers)
         self.device = device = model.norm.weight.device
         reasons = refusal_reasons(model, block)
@@ -273,6 +281,7 @@ class DominoDraftLayers:
             for rows in widths
         }
         self.widths = widths
+        self.draft_layers_on_chain = f"domino layer chain at rows {list(widths)}"
         self._stream: Optional[int] = None
         # The attention, decided at the first draft forward (_decide): None = undecided.
         self._serve = None

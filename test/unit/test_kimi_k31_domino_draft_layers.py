@@ -222,3 +222,19 @@ def test_the_decision_is_not_taken_inside_a_capture(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="capture"):
         built.plan(torch.empty(20), _batch(True))
+
+
+@pytest.mark.parametrize(
+    "block, expect",
+    [
+        (5, (5, 10, 15, 20, 25, 30, 35, 40)),
+        (8, (8, 16, 24, 32, 40)),
+    ],
+)
+def test_tp8_chain_widths_stop_at_the_measured_row_cap(block, expect):
+    """At TP8 the chain serves up to 40 rows (K4 x 8, K7 x 5); wider draft graphs keep
+    SGLang's layers. Other TPs keep the mailbox cap."""
+    widths = tuple(range(block, 64 + 1, block))
+    assert domino.MAX_CHAIN_ROWS[8] == 40
+    assert domino.chain_widths(widths, block, tp=8) == expect
+    assert domino.chain_widths(widths, block, tp=16) == domino.chain_widths(widths, block)
