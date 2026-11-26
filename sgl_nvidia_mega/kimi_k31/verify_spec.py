@@ -126,6 +126,46 @@ def _projection_layout(weights):
     return rows, (key, gate)
 
 
+class _WidthProjection:
+    """An MLA layer's folded projection for ``front`` widths, and over the packed weight's first ``rows`` rows
+    ([qkv-a | gate], same tactic as the unfolded build) for the other widths, into the same projected rows."""
+
+    def __init__(self, folded, unfolded, rows, front):
+        self.folded, self.unfolded, self.rows, self.front = folded, unfolded, rows, front
+
+    def run(self, x, out):
+        if x.shape[0] in self.front:
+            return self.folded.run(x, out)
+        self.unfolded.run(x, out[:, : self.rows])
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self.folded, name)
+
+
+def _split_projections(resources, rows, front):
+    """Give each folded MLA projection an unfolded companion for the widths outside ``front``."""
+    import sys
+
+    for attention in resources.attention.values():
+        if attention.kind != "mla":
+            continue
+        folded = attention.projection
+        module = sys.modules[type(folded).__module__]
+        wide = [b for b in folded.kernels if b not in front]
+        if not wide:
+            continue
+        weight = folded.weight[:rows]
+        unfolded = module.PreparedProjection(
+            weight,
+            {
+                b: module.projection_tactic("mla", b, weight.device, rows=rows)
+                for b in wide
+            },
+        ).prepare()
+        attention.projection = _WidthProjection(folded, unfolded, rows, front)
+
+
 class BuiltK31Verify:
     tensor_binding_kind = 31
     draft_sampler = None
@@ -174,6 +214,13 @@ class BuiltK31Verify:
             batches=self.widths,
             mla_pitch=mla_rows,
         )
+        # Widths the folded index front serves; the others project [qkv-a | gate] only (bitwise the unfolded path).
+        self.front_widths = frozenset()
+        if self.folded_index is not None:
+            from .verify_binding import FRONT_MAX_ROWS
+
+            self.front_widths = frozenset(w for w in self.widths if w <= FRONT_MAX_ROWS)
+            _split_projections(self.resources, self.folded_index[0], self.front_widths)
         self.indexers = {}
         for layer in self.resources.layers:
             if not hasattr(layer.self_attn, "q_b_proj"):

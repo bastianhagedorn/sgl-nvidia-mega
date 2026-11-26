@@ -16,7 +16,14 @@ from .verify_contract import served_request_batches
 # SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT=0 keeps the unfolded [qkv-a | gate] packing and the separate index chain
 # (development A/B switch).
 FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") != "0"
+# "2": the DCP q-mailbox step runs the index front, scoring and top-k exchange on main right behind the projection (PDL)
+# and the MLA query on the index stream; otherwise the front runs on the index stream beside the MLA query.
+FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "2"
 FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
+# Verify widths (rows) up to which the folded projection and the index front run; wider widths project the
+# [qkv-a | gate] rows only and run the separate index chain (the front's row-tile kernel measured faster than that
+# chain up to 16 rows on GB300). Development A/B knob.
+FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "16"))
 
 
 def folded_index_layout(mla_rows: int) -> tuple[int, int, int]:

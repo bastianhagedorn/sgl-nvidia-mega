@@ -396,6 +396,9 @@ class PreparedSparseVerifyMla:
         if self.front:
             from ..sm103.dsa.index_front import FusedIndexFront
 
+            from ..verify_binding import FRONT_ON_MAIN
+
+            self.front_on_main = FRONT_ON_MAIN
             key, key_col, gate_col = front
             self.index_projection = FusedIndexFront(
                 weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch
@@ -695,6 +698,17 @@ class PreparedSparseVerifyMla:
         rows = projected.shape[0]
         s = stream(b.device)
         main = torch.cuda.current_stream(b.device)
+        if self.front and self.front_on_main:
+            return self._run_mailbox_front_on_main(
+                projected,
+                out,
+                cache=cache,
+                block_table=block_table,
+                lengths=lengths,
+                q=q,
+                step=step,
+                write_slots=write_slots,
+            )
         self.index_stream.wait_stream(main)
         if not self.packed_index_gate and not self.front:
             self.index_stream.wait_stream(self.gate_stream)
@@ -718,6 +732,34 @@ class PreparedSparseVerifyMla:
         )
         self.cp_latent = None  # merged in DcpSparseValue's shared memory only
         mbox.value(b, rows, q, partial, lse, counts, projected, lengths, out, s)
+        return out
+
+
+    def _run_mailbox_front_on_main(
+        self, projected, out, *, cache, block_table, lengths, q, step, write_slots
+    ):
+        """``_run_mailbox`` with the streams swapped for the folded front: the front (index-K store + index query),
+        scoring and top-k exchange run on main right behind the projection, so the front's PDL launch stages wq_b
+        while the projection drains, and the MLA query (KV insert, q mailbox publish, QueryWait) forks onto the
+        index stream; the core joins it. Same kernels and inputs as ``_run_mailbox``."""
+        b, mbox = self.base, self.mailbox
+        rows = projected.shape[0]
+        main = torch.cuda.current_stream(b.device)
+        side = self.index_stream
+        side.wait_stream(main)  # the projection
+        iq, gates = self.index_projection.run(projected, self.index_cache, write_slots)
+        with torch.cuda.stream(side):
+            mbox.query(b, rows, q, projected, cache, write_slots, stream(b.device))
+        selected = self.selection.run(iq, gates, self.index_cache, block_table, step)
+        main.wait_stream(side)
+        local_rows, counts = selected
+        partial, lse = mbox.core(
+            self.cp_mla, cache, local_rows, counts, b.stock_scales, rows
+        )
+        self.cp_latent = None  # merged in DcpSparseValue's shared memory only
+        mbox.value(
+            b, rows, q, partial, lse, counts, projected, lengths, out, stream(b.device)
+        )
         return out
 
 
@@ -791,6 +833,7 @@ class MultiSparseVerifyMla:
         exchange=None,
         mailbox=None,
         front=None,
+        front_widths=(),
     ):
         self.base = base
         split = split or {}
@@ -806,7 +849,7 @@ class MultiSparseVerifyMla:
                 scratch=scratch,
                 exchange=exchange,
                 mailbox=mailbox,
-                front=front,
+                front=front if rows in front_widths else None,
             )
             for rows in widths
         }
@@ -913,6 +956,7 @@ class BuiltSparseVerify(BuiltK31Verify):
                 self.exchange,
                 mailbox,
                 front,
+                self.front_widths,
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core

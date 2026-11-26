@@ -59,7 +59,12 @@ class FoldedLayout(unittest.TestCase):
             self.assertGreaterEqual(rows, base + 160)
 
     def test_switch(self):
-        for value, expected in (("0", False), ("1", True), (None, True)):
+        for value, expected, main in (
+            ("0", False, False),
+            ("1", True, False),
+            ("2", True, True),
+            (None, True, False),
+        ):
             env = dict(os.environ)
             env.pop("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", None)
             if value is not None:
@@ -67,6 +72,7 @@ class FoldedLayout(unittest.TestCase):
             with patch.dict(os.environ, env, clear=True):
                 module = importlib.reload(verify_binding)
                 self.assertIs(module.FOLD_INDEX_PROJECTION, expected)
+                self.assertIs(module.FRONT_ON_MAIN, main)
         importlib.reload(verify_binding)
 
 
@@ -123,6 +129,30 @@ class ProjectionLayout(unittest.TestCase):
         self.assertTrue(verify_spec._row_view_of(packed[3776:3808], packed, 3776, (32, 7168)))
         self.assertFalse(verify_spec._row_view_of(packed[3775:3807], packed, 3776, (32, 7168)))
         self.assertFalse(verify_spec._row_view_of(packed[3776:3808].clone(), packed, 3776, (32, 7168)))
+
+
+@unittest.skipIf(verify_spec is None, f"verify_spec unavailable: {SPEC_SKIP}")
+class WidthProjection(unittest.TestCase):
+    def test_front_widths_run_the_folded_projection_others_the_unfolded_rows(self):
+        calls = []
+        folded = types.SimpleNamespace(
+            run=lambda x, out: calls.append(("folded", tuple(out.shape), out.stride(0))),
+            kernels={5: 0, 40: 0},
+        )
+        unfolded = types.SimpleNamespace(
+            run=lambda x, out: calls.append(("unfolded", tuple(out.shape), out.stride(0)))
+        )
+        projection = verify_spec._WidthProjection(folded, unfolded, 3648, frozenset({5}))
+        out = torch.empty(40, 3840)
+        projection.run(torch.empty(5, 7168), out[:5])
+        projection.run(torch.empty(40, 7168), out)
+        self.assertEqual(
+            calls, [("folded", (5, 3840), 3840), ("unfolded", (40, 3648), 3840)]
+        )
+        self.assertEqual(projection.kernels, {5: 0, 40: 0})
+
+    def test_row_cap_default(self):
+        self.assertEqual(verify_binding.FRONT_MAX_ROWS, 16)
 
 
 @unittest.skipIf(projection is None, f"projection unavailable: {PROJ_SKIP}")
@@ -182,6 +212,14 @@ class FoldedProfiles(unittest.TestCase):
             2,
         )
         self.assertEqual(src.count("if not self.packed_index_gate and not self.front:"), 2)
+
+    def test_front_on_main_keeps_the_mailbox_order_of_collectives(self):
+        # The front-on-main order swaps streams only: one mailbox query, one selection, then the core.
+        src = (ROOT / "sgl_nvidia_mega/kimi_k31/dsa/verify.py").read_text()
+        body = src[src.index("def _run_mailbox_front_on_main") : src.index("class SparseVerifyIndexKey")]
+        order = [body.index(k) for k in ("side.wait_stream(main)", "self.index_projection.run(", "mbox.query(",
+                                          "self.selection.run(", "main.wait_stream(side)", "mbox.core(", "mbox.value(")]
+        self.assertEqual(order, sorted(order))
 
 
 if __name__ == "__main__":
