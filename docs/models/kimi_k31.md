@@ -2,7 +2,7 @@
 
 | GPU | Tensor parallel | Coverage |
 | --- | --- | --- |
-| GB300 (SM103); 148-SM B300 (SM103) and B200/GB200 (SM100) with `sm148` | 16 (one NVLink domain); 8 | DFlash target verify steps of 8 rows a request (7 drafted tokens and the anchor) at 1 to 8 requests, without DCP or with DCP equal to TP, also as the decode role of a PD-disaggregated deployment; the DFlash2 draft decoder layers at one request; the DFlash2 Domino (corrector) draft's decoder layers at TP8 or TP16, any DFlash block size, one to eight requests. Served and measured end to end at TP16, one request; on GB200 (TP16 over four trays, `sm148`) served and measured end to end at one to four requests |
+| GB300 (SM103); 148-SM B300 (SM103) and B200/GB200 (SM100) with `sm148` | 16 (one NVLink domain); 8 | DFlash target verify steps of 8 rows a request (7 drafted tokens and the anchor) at 1 to 8 requests and of 5 rows a request at 1 to 12 requests (the 64-row envelope), without DCP or with DCP equal to TP, also as the decode role of a PD-disaggregated deployment; the DFlash2 draft decoder layers at one request; the DFlash2 Domino (corrector) draft's decoder layers at TP8 or TP16, any DFlash block size, one to eight requests. Served and measured end to end at TP16, one request; on GB200 (TP16 over four trays, `sm148`) served and measured end to end at one to four requests |
 
 The Kimi K3.1 megakernel (`sgl_nvidia_mega/kimi_k31`) runs the DFlash target verify
 step and the DFlash2 draft's decoder layers. It needs an SGLang with the Kimi K3.1
@@ -37,6 +37,24 @@ owners; elsewhere the trtllm-gen core runs, its KV split sized from the rank's s
 of the top-k (`dsa/mla.py` `cp_split_window`: ceil(2048 / DCP) keys, one CTA pair a
 row at DCP8). The choice is logged once per width.
 
+The verify serves up to 64 rows: 1 to 8 requests at 8 rows a request, 1 to 12 at 5 rows
+(`verify_contract.served_request_batches`); every row-sized buffer and tactic table is
+built for 64 rows. A captured verify size outside that is captured with SGLang's own
+forward, and an SGLang that replays such a graph (instead of running the verify eagerly)
+serves those rounds at its stock step; the DFlash runtime still runs the round.
+
+The DFlash runtime composes the round from SGLang's phases where SGLang binds them. Where
+SGLang splits its aux append around the accept (`aux_project` / `aux_store`), the
+projection of the verify block (the context fc, the corrector's context, each draft
+layer's latent and rotated k_pe) launches on the aux side stream right after the verify,
+beside the accept and the KDA commit; only the committed rows' writes (the draft pool,
+the draft window ring, the corrector's window) follow the accept. The draft's and the
+verify's forward metadata and graph inputs are planned on a highest-priority plan stream
+right after the block's preparation, beside the aux and the draft graph; the verify is
+planned beside the draft graph only where SGLang keeps the draft runner's graph inputs
+private (`private_graph_inputs`), since its process-wide input pool would otherwise share
+them with the verify's. Both change stream order only.
+
 A transformer-corrector draft (sgl-project/sglang#52165, e.g. the Domino projector and
 2-layer corrector of Kimi-K3.1-Dflash2-Preview-v2) keeps SGLang's draft forward; inside
 its draft CUDA graph the DFlash runtime replaces the corrector's head and rollout when
@@ -52,7 +70,9 @@ and values staged in shared memory once, split cluster barriers, and each CTA co
 its own head's cross query (one cluster barrier fewer per layer), bitwise equal to the
 first cluster kernel. The rollout's arithmetic is SGLang's with its own
 summation order (tolerance numerics); a setup either kernel does not serve keeps
-SGLang's head or rollout, logged once on TP rank 0.
+SGLang's head or rollout, logged once on TP rank 0. The rollout is chosen per captured
+draft-graph size: sizes whose clusters fit one wave (8 CTAs a request) run it, larger
+captured sizes keep SGLang's rollout and head in their graphs.
 
 The Domino draft's five sliding-window MLA decoder layers run on the megakernel chain
 (`kimi_k31/draft/domino.py`, `sm103/draft/layers.py`) at every draft-graph width of
