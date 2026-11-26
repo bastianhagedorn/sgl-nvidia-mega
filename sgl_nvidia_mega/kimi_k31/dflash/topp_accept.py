@@ -63,7 +63,9 @@ def build_refusal(device: Any, *, block_size: int, environ=os.environ) -> Option
         return f"a {device.type} device"
     capability = tuple(torch.cuda.get_device_capability(device))
     if capability not in SERVED_CAPABILITIES:
-        return f"sm_{capability[0]}{capability[1]} (its kernel is built for SM100 / SM103)"
+        return (
+            f"sm_{capability[0]}{capability[1]} (its kernel is built for SM100 / SM103)"
+        )
     from ..sm103.draft.topp_accept import MAX_BLOCK
 
     if not 2 <= int(block_size) <= MAX_BLOCK:
@@ -96,7 +98,7 @@ class TopPAcceptPhase:
         seed,
         tp_rank,
         environ=os.environ,
-    ) -> Optional["TopPAcceptPhase"]:
+    ) -> Optional[TopPAcceptPhase]:
         """Its JIT kernel and scratch for ``max_bs`` requests (an int, or a callable read only where it is
         built), at load; None (logged on TP rank 0) where the toggle, the device or the block keeps SGLang's
         sampled accept."""
@@ -143,7 +145,9 @@ class TopPAcceptPhase:
             tp_rank=tp_rank,
         )
 
-    def unserved(self, sampling_info, logits, candidate_ids, q_rows, *, bs: int) -> Optional[str]:
+    def unserved(
+        self, sampling_info, logits, candidate_ids, q_rows, *, bs: int
+    ) -> Optional[str]:
         """Why this round's accept stays SGLang's, or None; host state only."""
         if sampling_info.need_top_k_sampling:
             return "top-k"

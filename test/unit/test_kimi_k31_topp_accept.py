@@ -5,7 +5,6 @@ around it, and a CPU reference of the kernel's algorithm (exact top-p set, block
 the sparse q, the bonus by an exponential race split into the row's non-candidate race and the decision's
 candidate race) against the closed-form distribution of SGLang's rule."""
 
-import copy
 import logging
 import math
 import types
@@ -38,12 +37,18 @@ class _Kernel:
         self.calls = []
 
     def fits(self, rows, candidates, block):
-        return 2 <= block <= 32 and rows <= self.max_rows and candidates <= self.max_candidates
+        return (
+            2 <= block <= 32
+            and rows <= self.max_rows
+            and candidates <= self.max_candidates
+        )
 
     def run(self, **kw):
         self.calls.append(kw)
         bs = kw["candidates"].shape[0]
-        return torch.full((bs,), 3, dtype=torch.int32), torch.full((bs,), 5, dtype=torch.int64)
+        return torch.full((bs,), 3, dtype=torch.int32), torch.full(
+            (bs,), 5, dtype=torch.int64
+        )
 
 
 class TopPAcceptSwitch(unittest.TestCase):
@@ -62,12 +67,21 @@ class TopPAcceptSwitch(unittest.TestCase):
     def test_it_is_built_only_where_the_device_and_block_serve_it(self):
         refusal = self.mod.build_refusal
         env_off = {self.mod.TOGGLE: "0"}
-        self.assertEqual(refusal("cuda:0", block_size=8, environ=env_off), f"{self.mod.TOGGLE}=0")
+        self.assertEqual(
+            refusal("cuda:0", block_size=8, environ=env_off), f"{self.mod.TOGGLE}=0"
+        )
         self.assertEqual(refusal("cpu", block_size=8, environ={}), "a cpu device")
-        for capability, served in (((9, 0), False), ((10, 0), True), ((10, 3), True), ((12, 0), False)):
+        for capability, served in (
+            ((9, 0), False),
+            ((10, 0), True),
+            ((10, 3), True),
+            ((12, 0), False),
+        ):
             with (
                 self.subTest(capability=capability),
-                patch.object(torch.cuda, "get_device_capability", return_value=capability),
+                patch.object(
+                    torch.cuda, "get_device_capability", return_value=capability
+                ),
             ):
                 reason = refusal("cuda:0", block_size=8, environ={})
                 self.assertEqual(reason is None, served, reason)
@@ -97,7 +111,8 @@ class TopPAcceptSwitch(unittest.TestCase):
         self.assertIsNotNone(phase)
         _, kw = phase.kernel.built
         self.assertEqual(
-            (kw["vocab"], kw["max_rows"], kw["max_candidates"], kw["seed"]), (163840, 64, 4096, 7)
+            (kw["vocab"], kw["max_rows"], kw["max_candidates"], kw["seed"]),
+            (163840, 64, 4096, 7),
         )
         self.assertTrue(phase.block_verification)
         self.assertIn("top-p block accept built", logs.output[0])
@@ -129,7 +144,9 @@ class TopPAcceptSwitch(unittest.TestCase):
         )
 
     def test_the_runtime_builds_none_on_a_cpu_device(self):
-        case = split_merge.K31DFlashRuntimeRound("test_init_builds_the_sampled_accept_and_arms_the_deferral_before_capture")
+        case = split_merge.K31DFlashRuntimeRound(
+            "test_init_builds_the_sampled_accept_and_arms_the_deferral_before_capture"
+        )
         case.setUp()
         try:
             runtime = case._runtime()
@@ -185,7 +202,10 @@ class TopPAcceptHandBack(unittest.TestCase):
         self.assertIsNone(self._why(_info(need_top_p_sampling=False)))
         # a corrector's pool of 2048 candidates per row
         self.assertIsNone(
-            self._why(ids=torch.zeros(1, 7, 2048, dtype=torch.int64), q=torch.zeros(1, 7, 2048))
+            self._why(
+                ids=torch.zeros(1, 7, 2048, dtype=torch.int64),
+                q=torch.zeros(1, 7, 2048),
+            )
         )
 
     def test_each_reason_is_named(self):
@@ -198,7 +218,8 @@ class TopPAcceptHandBack(unittest.TestCase):
             "layout": dict(ids=torch.zeros(1, 6, 16, dtype=torch.int64)),
             "layout ": dict(ids=torch.zeros(1, 7, 16)),
             "beyond its scratch": dict(
-                ids=torch.zeros(1, 7, 8192, dtype=torch.int64), q=torch.zeros(1, 7, 8192)
+                ids=torch.zeros(1, 7, 8192, dtype=torch.int64),
+                q=torch.zeros(1, 7, 8192),
             ),
         }
         for expected, kw in cases.items():
@@ -206,9 +227,15 @@ class TopPAcceptHandBack(unittest.TestCase):
                 reason = self._why(**kw)
                 self.assertIsNotNone(reason)
                 self.assertIn(expected.strip(), reason)
-        self.assertIn("beyond its scratch", self._why(logits=torch.zeros(72, 40), bs=9,
-                                                       ids=torch.zeros(9, 7, 16, dtype=torch.int64),
-                                                       q=torch.zeros(9, 7, 16)))
+        self.assertIn(
+            "beyond its scratch",
+            self._why(
+                logits=torch.zeros(72, 40),
+                bs=9,
+                ids=torch.zeros(9, 7, 16, dtype=torch.int64),
+                q=torch.zeros(9, 7, 16),
+            ),
+        )
 
     def test_a_reason_is_logged_once(self):
         from sgl_nvidia_mega.kimi_k31.dflash import topp_accept
@@ -216,9 +243,13 @@ class TopPAcceptHandBack(unittest.TestCase):
         info = _info(need_top_k_sampling=True)
         with self.assertLogs(topp_accept.logger, logging.INFO) as logs:
             for _ in range(3):
-                self.assertFalse(self.phase.serves(info, self.logits, self.ids, self.q, bs=1))
+                self.assertFalse(
+                    self.phase.serves(info, self.logits, self.ids, self.q, bs=1)
+                )
             self.assertFalse(
-                self.phase.serves(_info(need_min_p_sampling=True), self.logits, self.ids, self.q, bs=1)
+                self.phase.serves(
+                    _info(need_min_p_sampling=True), self.logits, self.ids, self.q, bs=1
+                )
             )
         self.assertEqual(len(logs.output), 2)
         self.assertIn("top-k", logs.output[0])
@@ -229,14 +260,19 @@ class TopPAcceptHandBack(unittest.TestCase):
         for need_top_p in (True, False):
             info = _info(need_top_p_sampling=need_top_p)
             accept_len, bonus = self.phase.run(
-                logits=self.logits, sampling_info=info, candidates=tokens, candidate_ids=self.ids,
+                logits=self.logits,
+                sampling_info=info,
+                candidates=tokens,
+                candidate_ids=self.ids,
                 q_rows=self.q,
             )
             kw = self.phase.kernel.calls[-1]
             self.assertIs(kw["top_ps"], info.top_ps if need_top_p else None)
             self.assertIs(kw["temperatures"], info.temperatures)
             self.assertTrue(kw["block_verification"])
-            self.assertEqual((accept_len.dtype, bonus.dtype), (torch.int32, torch.int64))
+            self.assertEqual(
+                (accept_len.dtype, bonus.dtype), (torch.int32, torch.int64)
+            )
         self.assertEqual(self.phase.rounds, 2)
 
 
@@ -244,7 +280,13 @@ class K31DFlashRuntimeTopPAccept(split_merge.K31DFlashRuntimeRound):
     """The runtime with the top-p accept built (its kernel faked): a sampled round's accept runs it between
     SGLang's adjustments and the rank-0 broadcast; what it hands back runs SGLang's."""
 
-    vars().update({name: None for name in dir(split_merge.K31DFlashRuntimeRound) if name.startswith("test_")})
+    vars().update(
+        {
+            name: None
+            for name in dir(split_merge.K31DFlashRuntimeRound)
+            if name.startswith("test_")
+        }
+    )
 
     def setUp(self):
         super().setUp()
@@ -264,7 +306,11 @@ class K31DFlashRuntimeTopPAccept(split_merge.K31DFlashRuntimeRound):
                 return super().run(**kw)
 
         for target, name, value in (
-            (topp_accept, "build_refusal", lambda device, block_size, environ=None: None),
+            (
+                topp_accept,
+                "build_refusal",
+                lambda device, block_size, environ=None: None,
+            ),
             (kernels, "TopPAccept", Kernel),
         ):
             mocked = patch.object(target, name, value)
@@ -300,12 +346,20 @@ class K31DFlashRuntimeTopPAccept(split_merge.K31DFlashRuntimeRound):
                 self.spec.speculative_use_block_verification = block_verification
                 runtime = self._runtime()
                 self.assertIsNotNone(runtime._topp_accept)
-                self.assertEqual(runtime._topp_accept.block_verification, block_verification)
+                self.assertEqual(
+                    runtime._topp_accept.block_verification, block_verification
+                )
                 accept = self._accept_calls(runtime, need_top_p_sampling=True)
                 self.assertEqual(
                     accept[:6],
-                    ["is_deferred_shard", "gather", "adjust", "mk_topp_accept", "rank0_broadcast",
-                     "simulate"],
+                    [
+                        "is_deferred_shard",
+                        "gather",
+                        "adjust",
+                        "mk_topp_accept",
+                        "rank0_broadcast",
+                        "simulate",
+                    ],
                 )
                 self.assertNotIn("sglang_sampled_accept", self.calls)
                 kw = self.kernel.calls[-1]
@@ -322,12 +376,17 @@ class K31DFlashRuntimeTopPAccept(split_merge.K31DFlashRuntimeRound):
     def test_what_it_does_not_serve_runs_sglangs_sampled_accept(self):
         self.spec.speculative_use_block_verification = True
         runtime = self._runtime()
-        for sampling in (dict(need_top_k_sampling=True), dict(need_min_p_sampling=True)):
+        for sampling in (
+            dict(need_top_k_sampling=True),
+            dict(need_min_p_sampling=True),
+        ):
             with self.subTest(**sampling):
                 kw = dict(need_top_p_sampling=True)
                 kw.update(sampling)
                 accept = self._accept_calls(runtime, **kw)
-                self.assertEqual(accept[3:5], ["sglang_sampled_accept", "rank0_broadcast"])
+                self.assertEqual(
+                    accept[3:5], ["sglang_sampled_accept", "rank0_broadcast"]
+                )
                 self.assertNotIn("mk_topp_accept", self.calls)
 
     def test_the_switch_off_keeps_sglangs_sampled_accept(self):
@@ -335,7 +394,11 @@ class K31DFlashRuntimeTopPAccept(split_merge.K31DFlashRuntimeRound):
 
         self.spec.speculative_use_block_verification = True
         with (
-            patch.object(topp_accept, "build_refusal", lambda device, block_size, environ=None: "off"),
+            patch.object(
+                topp_accept,
+                "build_refusal",
+                lambda device, block_size, environ=None: "off",
+            ),
         ):
             runtime = self._runtime()
         self.assertIsNone(runtime._topp_accept)
@@ -388,15 +451,27 @@ def reference_accept(logits, T, top_p, tokens, ids, q, block, gen):
         ex = -torch.log(torch.rand(V, generator=gen, dtype=torch.float64))
         nonc = (e > 0) & ~cand
         key = torch.where(nonc, ex / e.clamp_min(1e-300), torch.full_like(e, math.inf))
-        rows.append(dict(e=e, sk=sk, nc=float(e[nonc].sum()), rmin=float(key.min()),
-                         rarg=int(key.argmin()), ex=ex, first=first))
+        rows.append(
+            dict(
+                e=e,
+                sk=sk,
+                nc=float(e[nonc].sum()),
+                rmin=float(key.min()),
+                rarg=int(key.argmin()),
+                ex=ex,
+                first=first,
+            )
+        )
     coins = torch.rand(gamma + 1, generator=gen, dtype=torch.float64)
 
     def qof(j, x):
         k = rows[j]["first"].get(x)
         return float(q[j, k]) if k is not None else 0.0
 
-    p_x = [float(rows[i - 1]["e"][int(tokens[i])]) / rows[i - 1]["sk"] for i in range(1, gamma + 1)]
+    p_x = [
+        float(rows[i - 1]["e"][int(tokens[i])]) / rows[i - 1]["sk"]
+        for i in range(1, gamma + 1)
+    ]
     q_x = [qof(i - 1, int(tokens[i])) for i in range(1, gamma + 1)]
 
     def weights(j, s):
@@ -417,7 +492,9 @@ def reference_accept(logits, T, top_p, tokens, ids, q, block, gen):
             if coins[i] < a[i]:
                 h = a[i]
                 if i < gamma and 0 < a[i] < 1:
-                    R = a[i] * rows[i]["nc"] / rows[i]["sk"] + sum(weights(i, a[i]).values())
+                    R = a[i] * rows[i]["nc"] / rows[i]["sk"] + sum(
+                        weights(i, a[i]).values()
+                    )
                     h = R / (R + 1 - a[i])
                 if coins[i] < h:
                     tau = i
@@ -456,7 +533,9 @@ def sglang_rule(logits, T, top_p, tokens, ids, q, block):
         P.append(e / e.sum())
     qd = torch.zeros(gamma, V, dtype=torch.float64)
     for j in range(gamma):
-        for k in reversed(range(ids.shape[1])):  # the first occurrence wins, as the kernel's claim
+        for k in reversed(
+            range(ids.shape[1])
+        ):  # the first occurrence wins, as the kernel's claim
             qd[j, int(ids[j, k])] = float(q[j, k])
     px = [float(P[i - 1][int(tokens[i])]) for i in range(1, gamma + 1)]
     qx = [float(qd[i - 1][int(tokens[i])]) for i in range(1, gamma + 1)]
@@ -519,8 +598,12 @@ class TopPAcceptReference(unittest.TestCase):
         logits = torch.randn(self.Q, self.V, generator=g, dtype=torch.float64) * 2
         logits[:, :4] += 3
         logits = logits.float().bfloat16().double()  # ties
-        ids = torch.stack([torch.randperm(self.V, generator=g)[: self.K] for _ in range(self.Q - 1)])
-        q = torch.softmax(torch.randn(self.Q - 1, self.K, generator=g, dtype=torch.float64), -1)
+        ids = torch.stack(
+            [torch.randperm(self.V, generator=g)[: self.K] for _ in range(self.Q - 1)]
+        )
+        q = torch.softmax(
+            torch.randn(self.Q - 1, self.K, generator=g, dtype=torch.float64), -1
+        )
         pick = torch.multinomial(q, 1, generator=g).squeeze(1)
         drafts = ids.gather(1, pick[:, None]).squeeze(1)
         if outside:

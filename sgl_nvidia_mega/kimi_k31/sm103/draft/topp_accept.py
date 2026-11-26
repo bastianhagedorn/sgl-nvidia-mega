@@ -57,7 +57,15 @@ class TopPAccept:
     built at load. ``run`` is one launch on the current stream; it reads nothing on the host."""
 
     def __init__(
-        self, device, *, vocab, max_rows, max_candidates, seed, cluster=None, profile=False
+        self,
+        device,
+        *,
+        vocab,
+        max_rows,
+        max_candidates,
+        seed,
+        cluster=None,
+        profile=False,
     ):
         self.vocab = int(vocab)
         self.cluster = int(cluster) if cluster else cluster_for(self.vocab)
@@ -68,17 +76,23 @@ class TopPAccept:
         self.seed = int(seed) & ((1 << 63) - 1)
         self.module = _load(bool(profile))
         # globaltimer ns at the phase ends of row 0's first CTA (profile builds only)
-        self.prof = torch.zeros((24 if profile else 0,), dtype=torch.int64, device=device)
+        self.prof = torch.zeros(
+            (24 if profile else 0,), dtype=torch.int64, device=device
+        )
         self.rows_out = torch.zeros(
             (self.max_rows, _RECORD_WORDS), dtype=torch.int32, device=device
         )
         # per candidate (e or 0, or -1 for a repeated id; its Exp(1) draw; q; the token)
         self.cand_e = torch.zeros(
-            (self.max_rows * self.max_candidates * 4,), dtype=torch.float32, device=device
+            (self.max_rows * self.max_candidates * 4,),
+            dtype=torch.float32,
+            device=device,
         )
         # [0] requests decided, [1] the call's Philox offset, [2 + b] arrivals of request b; the kernel
         # leaves them reset (and advances [1]).
-        self.counters = torch.zeros((2 + self.max_rows,), dtype=torch.int32, device=device)
+        self.counters = torch.zeros(
+            (2 + self.max_rows,), dtype=torch.int32, device=device
+        )
         self._no_top_p = torch.empty((0,), dtype=torch.float32, device=device)
 
     def fits(self, rows: int, candidates: int, block: int) -> bool:
