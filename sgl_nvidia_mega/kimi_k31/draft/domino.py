@@ -89,7 +89,10 @@ SGLANG_READS = {
     # the MK attention: the draft's KV pool, its rank-local window core
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/attention/flashinfer_mla_backend.py": ("token_to_kv_pool",),
-    "srt/layers/attention/trtllm_mla_backend.py": ("prebuilt_fp8_query",),
+    "srt/layers/attention/trtllm_mla_backend.py": (
+        "prebuilt_fp8_query",
+        "forward_window_latent",
+    ),
     "srt/layers/rotary_embedding/base.py": ("cos_sin_cache",),
     "srt/mem_cache/memory_pool.py": (
         "MLATokenToKVPool",
@@ -144,6 +147,10 @@ PARITY_ENV = "SGLANG_NVIDIA_MEGAKERNEL_DRAFT_LAYERS_PARITY"
 # measure the layer chain's own error under PARITY_ENV.
 ATTENTION_HOOK_ENV = "SGLANG_NVIDIA_MEGAKERNEL_DRAFT_ATTENTION_HOOK"
 PARITY_LOG_S = 30.0
+# A/B switch (to be removed before merge): 0 keeps the attention module's window core
+# (its LSE, zero-key fixup and latent copy) instead of the backend's in-place call.
+WINDOW_LATENT_ENV = "SGLANG_NVIDIA_MEGAKERNEL_DRAFT_WINDOW_LATENT"
+WINDOW_LATENT = os.environ.get(WINDOW_LATENT_ENV, "1") != "0"
 
 
 class _NoOproj(torch.nn.Module):
@@ -285,6 +292,7 @@ class DominoDraftLayers:
         self._stream: Optional[int] = None
         # The attention, decided at the first draft forward (_decide): None = undecided.
         self._serve = None
+        self._core_logged: set = set()
         self._tp_rank = group.rank_in_group
         self._cos_sin = first.self_attn.rotary_emb.cos_sin_cache
         self._parity = os.environ.get(PARITY_ENV, "0") == "1"
@@ -517,20 +525,41 @@ class DominoDraftLayers:
     def _core(self, forward_batch):
         """The attention core on the MK query [rows, heads, 576] FP8 (absorbed, RoPE'd),
         into latent [rows, heads, 512] BF16: SGLang's rank-local sliding-window MLA over
-        the draft cache (the backend takes the prebuilt FP8 query)."""
+        the draft cache. The backend's ``forward_window_latent`` writes the latent in
+        place (the same trtllm-gen decode without the LSE, the zero-key fixup and the
+        output copy, which a rank-local window does not need); a backend without it, or
+        a call it declines, runs the attention module (the backend takes the prebuilt
+        FP8 query) and copies its output."""
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        window = getattr(get_attn_backend(), "forward_window_latent", None)
+        if not WINDOW_LATENT:
+            window = None
 
         def core(i, query, latent):
             attn = self.model.layers[i].self_attn.attn_mqa
-            out = attn(
-                query.view(torch.float8_e4m3fn),
-                None,
-                None,
-                forward_batch,
-                save_kv_cache=False,
-            )
+            query = query.view(torch.float8_e4m3fn)
+            served = window is not None and window(query, attn, forward_batch, latent)
+            self._log_core(served)
+            if served:
+                return
+            out = attn(query, None, None, forward_batch, save_kv_cache=False)
             latent.copy_(out.view(latent.shape))
 
         return core
+
+    def _log_core(self, served: bool) -> None:
+        """Logs the window core's path once per path (TP rank 0)."""
+        if served in self._core_logged:
+            return
+        self._core_logged.add(served)
+        self._log(
+            "NVIDIA megakernel: draft window core %s",
+            "in place (backend forward_window_latent: no LSE, fixup or copy)"
+            if served
+            else "through the attention module (+ latent copy)%s"
+            % ("" if WINDOW_LATENT else f" ({WINDOW_LATENT_ENV}=0)"),
+        )
 
     # ---- test hook (PARITY_ENV)
 
