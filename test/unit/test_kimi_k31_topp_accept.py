@@ -116,6 +116,22 @@ class TopPAcceptSwitch(unittest.TestCase):
         )
         self.assertTrue(phase.block_verification)
         self.assertIn("top-p block accept built", logs.output[0])
+        # a long decode-graph list: the scratch stays at MAX_ROWS rows
+        with (
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
+            patch.object(kernels, "TopPAccept", _Kernel),
+        ):
+            big = self.mod.TopPAcceptPhase.build(
+                device="cuda:0",
+                vocab=163840,
+                block_size=8,
+                max_bs=lambda: 512,
+                block_verification=True,
+                seed=7,
+                tp_rank=1,
+                environ={},
+            )
+        self.assertEqual(big.kernel.built[1]["max_rows"], self.mod.MAX_ROWS)
         # off: nothing built, the reason logged on TP rank 0 only
         with self.assertLogs(self.mod.logger, logging.INFO) as logs:
             off = self.mod.TopPAcceptPhase.build(

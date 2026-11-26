@@ -44,6 +44,9 @@ TOGGLE = "SGLANG_NVIDIA_MEGAKERNEL_TOPP_ACCEPT"
 # Candidates per draft row its scratch holds: a selector's top-k (16 / 32) or a corrector's pool (2048 by
 # default).
 MAX_CANDIDATES = 4096
+# Verify rows its scratch holds at most (bs x block; 16 MB of candidate records at MAX_CANDIDATES): a round
+# beyond it runs SGLang's sampled accept.
+MAX_ROWS = 256
 # The architectures whose sm103/ kernels this package runs (K3.1 runs its sm103/ code on SM100 as well).
 SERVED_CAPABILITIES = ((10, 0), (10, 3))
 
@@ -115,7 +118,7 @@ class TopPAcceptPhase:
                 kernel = kernels.TopPAccept(
                     torch.device(device),
                     vocab=int(vocab),
-                    max_rows=int(max_bs) * int(block_size),
+                    max_rows=min(int(max_bs) * int(block_size), MAX_ROWS),
                     max_candidates=MAX_CANDIDATES,
                     seed=int(seed),
                 )
