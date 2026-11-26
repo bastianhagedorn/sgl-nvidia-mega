@@ -539,14 +539,15 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
     )
     assert not unguarded, f"{_id(path)}: SGLang has no guard key {sorted(unguarded)}"
     # SGLang's own phases, its corrector with the corrector's window (sglang#52165), its
-    # corrector sampler's builder and its draft KV ring: an SGLang before each binds none
-    # of it, one with it binds all.
+    # corrector sampler's builder, its draft KV ring and its draft window ring: an SGLang
+    # before each binds none of it, one with it binds all.
     offered = _strings(_assigned(binding, "BINDINGS"))
     for group in (
         "DFLASH_STOCK_BINDINGS",
         "DFLASH_CORRECTOR_BINDINGS",
         "DFLASH_CORRECTOR_SAMPLER_BINDINGS",
         "DFLASH_RING_BINDINGS",
+        "DFLASH_WINDOW_RING_BINDINGS",
     ):
         names = _strings(_assigned(runtime, group))
         bound = names & offered
@@ -561,6 +562,15 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
         assert corrector == lifted, (
             f"{_id(path)}: binds {sorted(corrector)}, SGLang serves a corrector draft "
             f"to a runtime binding {sorted(lifted)}"
+        )
+    # Binding the window ring is what serving a draft that attends rank-local over it
+    # takes: SGLang's binding lifts its default window-ring guard on exactly this set.
+    window_ring = _strings(_assigned(runtime, "DFLASH_WINDOW_RING_BINDINGS"))
+    lifted = _strings(_assigned(binding, "WINDOW_RING_BINDINGS"))
+    if window_ring and lifted:
+        assert window_ring == lifted, (
+            f"{_id(path)}: binds {sorted(window_ring)}, SGLang serves a rank-local "
+            f"window draft to a runtime binding {sorted(lifted)}"
         )
 
 

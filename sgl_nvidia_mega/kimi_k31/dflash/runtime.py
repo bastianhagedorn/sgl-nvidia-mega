@@ -24,7 +24,8 @@ phases:
       block verification, a corrector's candidate pool) and the MK rank-0 broadcast of
       its decision -> simulated acceptance -> recurrent-state commit (MK KDA commit, or
       SGLang's) -> publish -> aux append (MK aux graph on the main stream, or SGLang's
-      aux graph, which also writes the corrector's window and the draft KV ring's rows)
+      aux graph, which also writes the corrector's window and the draft KV ring's or the
+      draft window ring's rows)
 
   It returns None, launching nothing, for a round no phase serves (``_unserved`` names
   the reason, logged once per reason on TP rank 0); SGLang then runs its own round.
@@ -36,7 +37,10 @@ offer. The target build refuses setups its kernels do not support (``SPEC``) and
 this runtime whenever it is built; the draft chain's offers (rows, head requests,
 widths) decide where the megakernel draft and aux run. Binding SGLang's corrector and
 its window (sglang#52165) is what lets SGLang bind it for a corrector draft; binding
-the draft KV ring is what lets it run with one.
+the draft KV ring is what lets it run with one, and binding the draft window ring (a
+sliding-window MLA draft that attends rank-local under DCP) what lets SGLang bind it for
+such a draft: the round fills each new request slot's window and writes the draft
+block's and the aux's rows at the ring's locations, as SGLang's round does.
 """
 
 from __future__ import annotations
@@ -171,6 +175,11 @@ SGLANG_READS = {
         "has_custom_logit_processor",
     ),
 }
+# SGLang's rank-local draft window ring, bound only where SGLang has it
+# (DFLASH_WINDOW_RING_BINDINGS); test/unit/test_contract.py pins it where present.
+SGLANG_OPTIONAL_READS = {
+    "srt/speculative/dflash_draft_window_ring.py": ("fill_new_requests", "block_locs"),
+}
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
 # its digest must match. _plain_deferral_refused, _arm_plain_deferral and
 # _prepare_megakernel_sampled_accept are copies; the head attach, the aux offer and the
@@ -231,6 +240,11 @@ DFLASH_CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
 DFLASH_CORRECTOR_SAMPLER_BINDINGS = frozenset({"corrector_sampler"})
 # SGLang's draft KV ring: the draft forward and SGLang's aux write its block locations.
 DFLASH_RING_BINDINGS = frozenset({"draft_kv_ring"})
+# SGLang's rank-local draft window ring: a new request slot's first round fills its
+# window (a DCP collective), and the draft forward and SGLang's aux write the block's
+# rows at its locations (the aux beside the draft pool's). SGLang binds this runtime
+# for a draft that attends rank-local over it only where it binds the ring.
+DFLASH_WINDOW_RING_BINDINGS = frozenset({"draft_window_ring"})
 # No setup guards: the build offers what the runtime runs on (see the module docstring).
 DFLASH_GUARDS: dict = {}
 
@@ -249,6 +263,9 @@ class _DraftBlock(NamedTuple):
     draft_tokens: torch.Tensor  # [bs, block], filled by _draft
     iteration_ids: Any  # the target runner's plan of this round's slots
     ring_locs: Optional[torch.Tensor]  # [bs * block], the draft KV ring's, or None
+    # [bs * block], the draft window ring's, or None: the draft writes there, the aux
+    # there and at the draft pool's slots
+    window_ring_locs: Optional[torch.Tensor]
     forward_batch: ForwardBatch  # the draft forward's
     draft_input: Any  # batch.spec_info at the round's start; the verify replaces it
 
@@ -263,6 +280,7 @@ class K31DFlashRuntime:
             | DFLASH_CORRECTOR_BINDINGS
             | DFLASH_CORRECTOR_SAMPLER_BINDINGS
             | DFLASH_RING_BINDINGS
+            | DFLASH_WINDOW_RING_BINDINGS
         )
         & BINDINGS.keys()
     )
@@ -308,6 +326,7 @@ class K31DFlashRuntime:
         )
         self._corrector_context = None
         self._ring = None
+        self._window_ring = None
         # A PD decode server receives no window: it starts at a request's first decode
         # position (as SGLang's round).
         self._corrector_cold_start = (
@@ -449,6 +468,10 @@ class K31DFlashRuntime:
             )
         if self._draft_kv_ring and DFLASH_RING_BINDINGS <= self.bindings:
             self._ring = pull("draft_kv_ring")
+        # Set where SGLang runs the draft's attention rank-local over it (its guard binds
+        # this runtime for such a draft only where it binds the ring).
+        if DFLASH_WINDOW_RING_BINDINGS <= self.bindings:
+            self._window_ring = pull("draft_window_ring")
         self._embed_module = unwrap_lora_layer(
             _resolve_dflash_embedding_module(self.draft_model, self._target_model)
         )
@@ -475,13 +498,14 @@ class K31DFlashRuntime:
             and {bs * block_size for bs in graph_bs} <= set(chain.widths)
         )
         # The aux writes the per-slot draft table and holds no sliding-window locations,
-        # no ring locations and no corrector window.
+        # no ring locations (draft KV ring or window ring) and no corrector window.
         sliding = (
             self._draft_runner.runner_ids.space(IdSpaceKind.SLIDING_WINDOW) is not None
         )
         aux_mk = (
             self._aux_chain is not None
             and not self._draft_kv_ring
+            and self._window_ring is None
             and not sliding
             and self._corrector is None
         )
@@ -542,6 +566,8 @@ class K31DFlashRuntime:
                     draft += f" (transformer corrector, rollout=mk, pool head={head_on})"
             if self._ring is not None:
                 draft += " (draft KV ring)"
+            if self._window_ring is not None:
+                draft += " (draft window ring)"
             logger.info(
                 "DFLASH round phases: draft=%s verify=mk aux=%s accept=%s broadcast=%s "
                 "kda_commit=%s (batch sizes %s)",
@@ -600,6 +626,9 @@ class K31DFlashRuntime:
                 "the draft KV ring (this SGLang binds none; its round writes the "
                 "block locations inline)"
             )
+        # The ring's fill and its block rows are SGLang's draft's and aux's.
+        if self._window_ring is not None and not self._stock:
+            return "the draft window ring (the megakernel aux writes none of its rows)"
         if self._stock:
             return None
         if not draft_mk:
@@ -861,13 +890,32 @@ class K31DFlashRuntime:
             else iteration_ids
         )
         draft_plan.bind(forward_batch, draft_translator)
-        ring_locs = None
+        ring_locs = window_ring_locs = None
         if self._ring is not None:
             # The draft forward writes the block's KV rows at the ring's locations.
             ring_locs = self._ring.block_locs(
                 batch.req_pool_indices, positions, block_size
             )
             forward_batch.out_cache_loc = ring_locs
+            forward_batch.out_cache_loc_virtual = None
+        elif self._window_ring is not None:
+            # A request slot's first round (once per allocation: a prefill, a PD
+            # transfer, a prefix hit, a retraction) brings its window into the ring, a
+            # DCP collective on the same batch on every rank. SGLang's last aux append
+            # may still write a freed slot's rows: joined first.
+            self._window_ring.fill_new_requests(
+                batch.reqs,
+                batch.req_pool_indices,
+                prefix_lens,
+                target_runner.req_to_token_pool.req_generation,
+                before_fill=self._join_aux,
+            )
+            # The draft attention reads and writes the ring: the draft block writes
+            # its rows there; the aux writes the committed ones there and to the pool.
+            window_ring_locs = self._window_ring.block_locs(
+                batch.req_pool_indices, positions, block_size
+            )
+            forward_batch.out_cache_loc = window_ring_locs
             forward_batch.out_cache_loc_virtual = None
         return _DraftBlock(
             prefix_lens=prefix_lens,
@@ -879,6 +927,7 @@ class K31DFlashRuntime:
             draft_tokens=draft_tokens,
             iteration_ids=iteration_ids,
             ring_locs=ring_locs,
+            window_ring_locs=window_ring_locs,
             forward_batch=forward_batch,
             draft_input=draft_input,
         )
@@ -1095,8 +1144,9 @@ class K31DFlashRuntime:
     def _append_aux(self, block: _DraftBlock, logits_output, commit_lens, *, bs):
         """The committed rows' target hidden states into the draft KV: the megakernel
         aux graph on the main stream (a collective) where the chain offers the rows,
-        else SGLang's aux graph, which also writes the corrector's window and the ring's
-        rows. Returns SGLang's side-stream event when it ran there."""
+        else SGLang's aux graph, which also writes the corrector's window and the draft
+        KV ring's rows, or the draft window ring's beside the draft pool's. Returns
+        SGLang's side-stream event when it ran there."""
         block_size = int(self.block_size)
         hidden = logits_output.hidden_states
         if hidden is None:
@@ -1114,8 +1164,11 @@ class K31DFlashRuntime:
             else block.iteration_ids.write_ids(runner_ids)
         )
         if bs * block_size not in self._aux_rows:
-            # An SGLang without the corrector takes no corrector_locs (none binds it).
+            # An SGLang without the corrector takes no corrector_locs, one without the
+            # window ring no ring_cache_loc (none binds them).
             corrector = {}
+            if block.window_ring_locs is not None:
+                corrector["ring_cache_loc"] = block.window_ring_locs
             if self._corrector is not None:
                 # The committed rows of the block's last window: its next proposal
                 # reads them (SGLang's round's locations).
