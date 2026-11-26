@@ -9,8 +9,11 @@
 // Numerics (declared, not bitwise):
 //   z = logits / T (IEEE division), m = max z, e = expf(z - m)            FP32, as SGLang's softmax
 //   top-p set = {e >= e*}: e* the largest value whose mass {e >= e*} reaches top_p * sum(e) (ties at e* kept), as
-//     flashinfer's AIR top-p (keep probs >= threshold). The masses are exact: each radix bin sums the integer
-//     significands of one binade (u64), so every CTA of a row picks the same e* and the sums do not depend on order.
+//     flashinfer's AIR top-p (keep probs >= threshold). Each radix bin's mass is an exact integer sum of the
+//     significands of one binade (u32 halves in SMEM, combined over the cluster in u64), converted to FP32 for the
+//     scan against top_p * S (S an FP32 tree sum), as flashinfer's deterministic AIR top-p; every CTA of a row
+//     picks the same e*. Only tokens with e >= (1 - top_p) S / (2 V) take part: those below hold at most half the
+//     mass outside the set, so e* is above them.
 //   p(x) = e(x) / S_K over the top-p set (S_K its exact mass, rounded to FP32)
 //   q is the draft's sparse q (candidate ids, probs); duplicates count once (as a dense scatter would)
 //   block verification (arXiv 2403.10444 Alg. 2, as SGLang's kernel): a_i = min(a_{i-1} p_{i-1}(X_i) / q_{i-1}(X_i), 1),
@@ -87,7 +90,7 @@ struct Params {
   int32_t* accept_len;  // [bs]
   int64_t* bonus;       // [bs]
   RowOut* rows_out;     // [rows]
-  float* cand_e;        // [rows, K]: e of each candidate if in the set, 0 if not, -1 if a duplicate
+  float* cand_e;        // [rows, K] float4 records: (e if in the set / 0 / -1 for a repeated id, Exp(1), q, token)
   uint32_t* counters;   // [0] requests decided, [1] call offset, [2 + b] arrivals of request b (self-resetting)
   uint64_t seed;
   unsigned long long* prof;  // K31_TOPP_PROFILE builds: phase end times (globaltimer ns) of row 0's CTA 0
