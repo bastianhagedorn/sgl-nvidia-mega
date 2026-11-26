@@ -37,8 +37,14 @@ class CpAsyncDispatch(unittest.TestCase):
         with patch("torch.cuda.get_device_capability", return_value=cap):
             return projection.PreparedProjection(weight, {5: (64, 8, 4, 8)}, output_dtype=out, cpasync=kind)
 
-    def test_default_on_with_caps(self):
+    def test_default_off(self):
         os.environ.pop("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK", None)
+        importlib.reload(projection)
+        self.assertFalse(projection.CPASYNC)
+        self.assertEqual(self._prepared("mla").cpasync_rows, 0)
+
+    def test_on_with_caps(self):
+        os.environ["SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK"] = "1"
         importlib.reload(projection)
         self.assertTrue(projection.CPASYNC)
         self.assertEqual(projection.CPASYNC_ROWS, {"mla": 8, "kda": 5})
@@ -58,6 +64,8 @@ class CpAsyncDispatch(unittest.TestCase):
         self.assertEqual(self._prepared("mla").cpasync_rows, 0)
 
     def test_only_opted_in_bf16_sm103_k7168(self):
+        os.environ["SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK"] = "1"
+        importlib.reload(projection)
         self.assertEqual(self._prepared(None).cpasync_rows, 0)
         self.assertEqual(self._prepared("draft").cpasync_rows, 0)
         self.assertEqual(self._prepared("mla", out=torch.float32).cpasync_rows, 0)
