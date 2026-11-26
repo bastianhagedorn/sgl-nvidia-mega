@@ -92,7 +92,7 @@ class Routing(unittest.TestCase):
     def _selection(self, score):
         sel = object.__new__(dsa_verify.VerifySelection)
         sel.split, sel.exchange, sel.exchange_out = None, None, None
-        sel.selected = torch.empty(5, 2048, dtype=torch.int32)
+        sel.selected = torch.empty(9, 2048, dtype=torch.int32)
         sel.row_tables = {}
         sel.score = score
         return sel
@@ -110,9 +110,10 @@ class Routing(unittest.TestCase):
         )
 
     def _run(self, sel, step):
+        rows = step.batch_requests * step.query_width
         calls = []
         fake_dg = types.ModuleType("deep_gemm")
-        fake_dg.fp8_paged_mqa_logits = lambda *a, **k: calls.append("deep_gemm") or torch.zeros(5, 128)
+        fake_dg.fp8_paged_mqa_logits = lambda *a, **k: calls.append("deep_gemm") or torch.zeros(rows, 128)
         topk = types.ModuleType("sglang.kernels.ops.attention.dsv4.topk")
         topk.topk_transform_paged_v2 = lambda *a, **k: calls.append("topk")
         logits = types.ModuleType("sglang.kernels.ops.attention.dsa.paged_mqa_logits")
@@ -126,8 +127,8 @@ class Routing(unittest.TestCase):
             },
         ):
             sel.run(
-                torch.empty(5, 32, 128),
-                torch.empty(5, 32, 1),
+                torch.empty(rows, 32, 128),
+                torch.empty(rows, 32, 1),
                 torch.empty(4, 64 * 132, dtype=torch.uint8),
                 torch.zeros(1, 2, dtype=torch.int32),
                 step,
