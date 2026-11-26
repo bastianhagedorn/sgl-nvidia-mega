@@ -2,16 +2,148 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """CPU tests of the K3.1 DFlash draft phase levers:
 
+- the candidate-pool head's split-K lm_head GEMM tactic (dflash/head.py ``vocab_tactic``)
+  and its place in the draft graph's tail hook (dflash/corrector.py: the GEMM first, the
+  corrector's input projections forked after it, then the selections);
 - the draft layer chain's window core (draft/domino.py ``_core``): the backend's in-place
   ``forward_window_latent`` when it serves the call, else the attention module and a copy.
-"""
+The GPU numerics are test/kernels/test_kimi_k31_pool_head_gemm.py."""
 
+import contextlib
 import types
 import unittest
 from unittest.mock import patch
 
 import pytest
 import torch
+
+head = pytest.importorskip("sgl_nvidia_mega.kimi_k31.dflash.head")
+
+
+# ---- the head's GEMM tactic
+
+
+@pytest.mark.parametrize("rows", [5, 8, 10, 15, 16, 20, 24, 25, 32, 40, 48, 56, 64])
+def test_the_vocab_tactic_reads_the_weight_once(rows):
+    m, n, split, stages = head.vocab_tactic(rows)
+    assert (m, split) == (64, 2)
+    assert n % 8 == 0 and rows <= n < rows + 8  # one N tile: the weight read once
+    assert 2 <= stages <= 12
+    # SplitKGemm: a stage holds (64 + N) x 128 BF16, the mailbox (split - 1) x 64 x N FP32
+    assert stages * (64 + n) * 128 * 2 + (split - 1) * 64 * n * 4 <= 218 * 1024
+
+
+def test_split_k_serves_up_to_the_measured_rows():
+    assert head.VOCAB_SPLITK_MAX_ROWS == 40
+
+
+def test_the_swept_tactic_at_one_request():
+    assert head.vocab_tactic(5) == head.vocab_tactic(8) == (64, 8, 2, 12)
+
+
+# ---- the head inside the draft graph
+
+
+class _Stream:
+    def __init__(self, name, log):
+        self.name, self.log = name, log
+
+    def wait_stream(self, other):
+        self.log.append(("wait", self.name, other.name))
+
+
+class _Head:
+    """A CorrectorPoolHead stand-in that records its calls."""
+
+    def __init__(self, log, serves=True, bs=2, slots=4):
+        self.log, self._serves = log, serves
+        self.weight = torch.zeros(16, 64, dtype=torch.bfloat16)
+        self.shape = (bs, slots)
+
+    def serves(self, rows):
+        return self._serves
+
+    def logits(self, block_hidden):
+        self.log.append(("logits", tuple(block_hidden.shape)))
+        bs, slots = self.shape
+        return torch.zeros(bs, slots + 1, 16)[:, 1:]
+
+    def select(self, local):
+        self.log.append(("select", tuple(local.shape)))
+        bs, slots = self.shape
+        return torch.zeros(bs, slots, 8, dtype=torch.bfloat16), torch.zeros(bs, 8, dtype=torch.int64)
+
+    def __call__(self, hidden):
+        self.log.append(("call", tuple(hidden.shape)))
+        return self.select(hidden)
+
+
+class HeadOrderInTheDraftGraph(unittest.TestCase):
+    def setUp(self):
+        from test_kimi_k31_corrector_rollout import _patch_cuda_parts, _tiny_stock
+
+        from sgl_nvidia_mega.kimi_k31.dflash import corrector
+
+        self.mod = corrector
+        _patch_cuda_parts(self)
+        self.stock = _tiny_stock(sampled=False)
+        bs = 2
+        self.stock.context = types.SimpleNamespace(
+            kv=self.stock.context.kv,
+            gather=lambda idx, pos: (
+                torch.zeros((bs, 256, 2, 512), dtype=torch.bfloat16),
+                torch.ones((bs, 256), dtype=torch.bool),
+            ),
+        )
+
+    def _run(self, mode, serves=True):
+        log = []
+        sampler, _, _ = self.mod.build_corrector_sampler(lambda max_bs: self.stock, graph_bs=[1, 2])
+        sampler._head = _Head(log, serves=serves)
+        sampler._rollout = types.SimpleNamespace(run=lambda **kw: log.append(("rollout",)))
+        main = _Stream("main", log)
+        sampler._proj_stream = _Stream("proj", log)
+        sampler._prep_stream = _Stream("prep", log)
+        project = sampler._project
+        sampler._project = lambda hidden, bs: (log.append(("project", bs)), project(hidden, bs))
+        bs, block = 2, 5
+        batch = types.SimpleNamespace(
+            input_ids=torch.arange(bs * block), req_pool_indices=torch.arange(bs),
+            positions=torch.arange(bs * block),
+        )
+        out = types.SimpleNamespace(hidden_states=torch.randn(bs * block, 64).to(torch.bfloat16))
+        with patch.object(self.mod, "HEAD_MODE", mode), patch.object(
+            torch.cuda, "current_stream", lambda *a: main
+        ), patch.object(torch.cuda, "stream", lambda s: contextlib.nullcontext()):
+            sampler.capture_hook(None, out, batch, bs * block)
+        return [e for e in log if e[0] != "wait" or e[1] == "proj"]
+
+    def test_splitk_runs_the_gemm_before_the_projections_fork(self):
+        log = self._run("splitk")
+        self.assertEqual(
+            log,
+            [("logits", (10, 64)), ("wait", "proj", "main"), ("project", 2),
+             ("select", (2, 4, 16)), ("rollout",)],
+        )
+
+    def test_fork_keeps_cublas_and_forks_after_it(self):
+        log = self._run("fork")
+        self.assertEqual(
+            log, [("wait", "proj", "main"), ("project", 2), ("select", (2, 4, 16)), ("rollout",)]
+        )
+
+    def test_a_batch_the_gemm_does_not_serve_falls_back_to_cublas(self):
+        log = self._run("splitk", serves=False)
+        self.assertNotIn(("logits", (10, 64)), log)
+        self.assertEqual(log[-2:], [("select", (2, 4, 16)), ("rollout",)])
+
+    def test_zero_forks_the_projections_beside_the_whole_head(self):
+        log = self._run("0")
+        self.assertEqual(
+            log,
+            [("wait", "proj", "main"), ("project", 2), ("call", (2, 4, 64)),
+             ("select", (2, 4, 64)), ("rollout",)],
+        )
 
 
 # ---- the window core

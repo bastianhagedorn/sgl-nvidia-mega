@@ -19,8 +19,9 @@ Inside the draft graph the rollout's inputs that do not depend on the draft laye
 block anchors, the corrector's context window and its validity, each slot's Exp(1)
 noise) are staged on a forked stream from the graph's head (``capture_head_hook``), so
 they run beside the layers; the two corrector input projections of the layers' hidden
-states run on a second forked stream beside the candidate-pool head. Both join before
-the rollout. The ops, their inputs and their order are SGLang's, so the values are
+states run on a second forked stream after the candidate-pool head's lm_head GEMM (which
+then has the GPU to itself), beside the head's latency-bound selections and all-gather.
+Both join before the rollout. The ops, their inputs and their order are SGLang's, so the values are
 bitwise the same as computing them in line (the noise draws keep their order too).
 
 The eager draft (a batch past the captured graphs) keeps SGLang's sampler.
@@ -28,6 +29,7 @@ The eager draft (a batch past the captured graphs) keeps SGLang's sampler.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Optional
 
 import torch
@@ -36,6 +38,14 @@ from sglang.srt.speculative.domino_utils import corrector_unary_scores
 
 from ..sm103.draft.corrector_cluster import ClusterRollout
 from .head import CorrectorPoolHead
+
+# A/B switch of the candidate-pool head inside the draft graph (to be removed before
+# merge): "splitk" (default) runs the shard's lm_head GEMM on the split-K projection over
+# the block rows and forks the corrector's input projections after it; "fork" keeps
+# cuBLAS for the GEMM and forks the projections after it; "0" forks them before the
+# GEMM (beside it) with cuBLAS, as before.
+HEAD_ENV = "SGLANG_NVIDIA_MEGAKERNEL_DRAFT_HEAD"
+HEAD_MODE = os.environ.get(HEAD_ENV, "splitk")
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 # (tp_group is SGLang's GroupCoordinator: world_size, rank_in_group, device_group, cpu_group.)
@@ -227,15 +237,34 @@ class MegakernelCorrectorDraftSampler:
         staged, self._staged_bs = self._staged_bs == bs, None
         if not staged:
             self._stage(forward_batch, bs)
+        head, local = self._head, None
+        if head is not None and main is not None and HEAD_MODE in ("splitk", "fork"):
+            # The weight-bound lm_head GEMM first, alone on the GPU; the projections
+            # then run beside the pool's selections and its all-gather (latency-bound,
+            # 8-CTA clusters).
+            block_hidden = out.hidden_states
+            if (
+                HEAD_MODE == "splitk"
+                and block_hidden.is_contiguous()
+                and head.serves(int(block_hidden.shape[0]))
+            ):
+                local = head.logits(block_hidden)
+            else:
+                local = F.linear(hidden.reshape(bs * slots, -1), head.weight).view(
+                    bs, slots, -1
+                )
         if main is not None:
-            # The projections beside the candidate-pool head.
+            # The projections beside the candidate-pool head (after its GEMM when
+            # ``local`` is computed).
             self._proj_stream.wait_stream(main)
             with torch.cuda.stream(self._proj_stream):
                 self._project(hidden, bs)
         else:
             self._project(hidden, bs)
-        if self._head is not None:
-            unary_scores, candidate_ids = self._head(hidden)
+        if local is not None:
+            unary_scores, candidate_ids = head.select(local)
+        elif head is not None:
+            unary_scores, candidate_ids = head(hidden)
         else:
             _, unary_scores, candidate_ids = corrector_unary_scores(
                 hidden,
@@ -288,5 +317,6 @@ def build_corrector_sampler(
         pool=min(int(stock.candidate_pool_size), int(stock.vocab_size)),
         slots=int(stock.block_size) - 1,
         max_bs=max(graph_bs),
+        graph_bs=tuple(graph_bs) if HEAD_MODE == "splitk" else (),
     )
     return MegakernelCorrectorDraftSampler(stock, head), [], head_why

@@ -18,10 +18,20 @@ rows. Both selections are one CuTe launch each (``pool_select``: an 8-CTA cluste
 request, radix select on the BF16 keys). Per request: the shard's lm_head GEMM, select,
 one multimem all-gather, select.
 
+The shard's lm_head GEMM runs on the megakernel's split-K projection (``SplitKGemm``,
+one N tile of the block's rows, split K 2: the weight is read once) over the draft
+layers' whole output rows, anchors included (``logits``), so it reads the contiguous
+hidden rows without a gather; the selection reads the slot rows through a strided view.
+``logits`` and ``select`` split the call so the runtime can start other work between
+them (the corrector's input projections after the weight-bound GEMM).
+
 Numerics (declared): the pool's set and its base logits are SGLang's (the logits are the
 same BF16 products, gathered rather than all-reduced, and the global top ``K`` of the
 shards' top ``K`` is the global top ``K``), except where candidates tie at the pool's
-boundary (either may enter). The pool's order is the selection's own; SGLang's order is
+boundary (either may enter). The split-K GEMM sums FP32 products in its own order (two
+K halves) before the one BF16 rounding of each logit, where cuBLAS sums in its own: a
+logit can differ by one BF16 unit (GB300: rel L2 vs FP32 1.66e-3 for both), which can
+swap candidates that tie at the pool's boundary after rounding. The pool's order is the selection's own; SGLang's order is
 unspecified too (``torch.topk(sorted=False)``) and differs between its two paths, and the
 corrector's picks read the pool by candidate, so only exact score ties and the draw's
 noise-to-candidate pairing depend on it.
@@ -37,6 +47,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 )
 
 from ..sm103.draft.pool_select import CTAS, THREADS, select_pool, select_rank
+from ..sm103.k3.gemm.projection import PreparedProjection
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
@@ -53,7 +64,7 @@ class CorrectorPoolHead:
     symmetric buffer's rendezvous) and at every call."""
 
     @classmethod
-    def build(cls, *, lm_head, tp_group, vocab_size, pool, slots, max_bs):
+    def build(cls, *, lm_head, tp_group, vocab_size, pool, slots, max_bs, graph_bs=()):
         """The head over SGLang's TP ``tp_group`` (a GroupCoordinator), or None and why
         not. Collective; the decision is the same on every rank (multicast agreed)."""
         shard = getattr(lm_head, "shard_indices", None)
@@ -81,6 +92,7 @@ class CorrectorPoolHead:
             pool=pool,
             slots=slots,
             max_bs=max_bs,
+            graph_bs=graph_bs,
         )
         # Every rank gathers on the same path, or none does.
         multicast = torch.tensor([int(head.state.symm_mem_hdl.multicast_ptr != 0)])
@@ -91,7 +103,9 @@ class CorrectorPoolHead:
             return None, ["a TP group without NVLink multicast"]
         return head, []
 
-    def __init__(self, *, lm_head, group, rank, world, vocab_size, pool, slots, max_bs):
+    def __init__(
+        self, *, lm_head, group, rank, world, vocab_size, pool, slots, max_bs, graph_bs=()
+    ):
         shard = lm_head.shard_indices
         self.weight = lm_head.weight[: int(shard.num_org_elements_padded)]
         self.num_org = int(shard.num_org_elements)
@@ -108,6 +122,20 @@ class CorrectorPoolHead:
         self.row = torch.empty((int(max_bs), self.width), dtype=torch.bfloat16, device=dev)
         self.base = torch.empty((int(max_bs), self.slots, self.pool), dtype=torch.bfloat16, device=dev)
         self.cand = torch.empty((int(max_bs), self.pool), dtype=torch.int64, device=dev)
+        # The split-K lm_head GEMM over a batch's block rows (slots + 1 per request), per
+        # captured batch size (CUDA only: the CPU tests run the eager path).
+        self.block = self.slots + 1
+        self.gemm = None
+        rows = sorted(
+            r for r in {int(bs) * self.block for bs in graph_bs} if r <= VOCAB_SPLITK_MAX_ROWS
+        )
+        if dev.type == "cuda" and rows and self.weight.dtype == torch.bfloat16:
+            self.gemm = PreparedProjection(
+                self.weight, {r: vocab_tactic(r) for r in rows}
+            ).prepare()
+            self.logits_rows = torch.empty(
+                (rows[-1], int(self.weight.shape[0])), dtype=torch.bfloat16, device=dev
+            )
 
     @staticmethod
     def refusals(*, world, vocab_size, pool, num_org, padded, slots) -> list[str]:
@@ -126,13 +154,51 @@ class CorrectorPoolHead:
             reasons.append("shards that do not cover the vocabulary")
         return reasons
 
-    def __call__(self, hidden: torch.Tensor):
-        bs, slots, _ = hidden.shape
+    def serves(self, rows: int) -> bool:
+        """Whether ``logits`` runs the split-K GEMM over ``rows`` block rows."""
+        return self.gemm is not None and rows in self.gemm.kernels
+
+    def logits(self, block_hidden: torch.Tensor) -> torch.Tensor:
+        """``block_hidden`` [bs * block, H] BF16 (contiguous: every block row, the
+        anchors included) -> the slots' shard logits [bs, slots, shard] (a strided view
+        of the block rows' logits)."""
+        rows = int(block_hidden.shape[0])
+        out = self.logits_rows[:rows]
+        self.gemm.run(block_hidden, out)
+        return out.view(rows // self.block, self.block, -1)[:, 1:]
+
+    def select(self, local: torch.Tensor):
+        """The pool from the slots' shard logits ``local`` [bs, slots, shard]."""
+        bs, slots, _ = local.shape
         k, world = self.local_k, self.world
-        local = F.linear(hidden.reshape(bs * slots, -1), self.weight).view(bs, slots, -1)
         row = self.row[:bs]
         select_rank(local, row, num_org=self.num_org, vocab_start=self.vocab_start, k=k)
         gathered = all_gather_inner(self.state, row, world * self.width, safe=False)
         base, cand = self.base[:bs], self.cand[:bs]
         select_pool(gathered, base, cand, world=world, slots=slots, k=k, pool=self.pool)
         return base, cand
+
+    def __call__(self, hidden: torch.Tensor):
+        bs, slots, _ = hidden.shape
+        local = F.linear(hidden.reshape(bs * slots, -1), self.weight).view(bs, slots, -1)
+        return self.select(local)
+
+
+# The widest batch (block rows) whose lm_head GEMM runs split-K; wider ones keep cuBLAS.
+# GB300, TP8 shard 20480 x 7168, CUDA graph replay after an L2 flush
+# (test/kernels/test_kimi_k31_pool_head_gemm.py): split-K vs cuBLAS 56.5 vs 68.7 us (5 rows),
+# 57.5 vs 68.8 (8), 58.5-60.7 vs 64.8-68.7 (10-32), 62.6 vs 64.7 (40), 68.7 vs 64.6 (64).
+VOCAB_SPLITK_MAX_ROWS = 40
+
+
+def vocab_tactic(rows):
+    """(M tile, N tile, split K, stages) of the lm_head shard GEMM over ``rows`` block
+    rows: one N tile of the rows rounded to 8 (the weight read once), split K 2, as many
+    stages (at most 12) as fit 218 KB beside the split-K mailbox. GB300 sweep (one GPU,
+    cold weights, 20480 x 7168): 4-7 rows (64, 8, 2, 12) 45.8-46.2 us vs cuBLAS
+    50.7-51.5 us."""
+    n = (int(rows) + 7) // 8 * 8
+    split = 2
+    stage = (64 + n) * 128 * 2
+    budget = 218 * 1024 - (split - 1) * 64 * n * 4
+    return (64, n, split, max(2, min(12, budget // stage)))
