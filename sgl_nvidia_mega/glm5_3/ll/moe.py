@@ -21,7 +21,10 @@ next hop (contract token ``mlp:deferred_finalize``):
    ``step.nvfp4_input``), or ``quantize_hidden_states_fp4`` of the input;
 3. the shared expert on the layer's alternate stream (or, with the option unit
    ``ll.moe.alt_stream_priority``, on a stream of the greatest priority created at
-   build), joined before returning;
+   build), joined before returning. Its gate_up and down GEMMs run on
+   ``ll.linear("shared_gate_up")`` / ``ll.linear("shared_down")`` (SGLang's GEMM, bit
+   for bit, at the rows their plans do not serve) when it is the plain
+   ``DeepseekV2MLP`` path ``dense_reason`` accepts, else as ``shared_experts(x)``;
 
 and return ``hops.DeferredFinalize``, which the next hop finalizes inside its
 all-reduce (P9).
@@ -319,6 +322,12 @@ class LlMoeFamily:
         facts = dict(target=self.target, sms=self.sms)
         for mlp, _ in self.layers.values():
             ll.build_linear("router", mlp.gate, self.widths, **facts)
+            if shared_reason(mlp) is None:
+                shared = mlp.shared_experts
+                ll.build_linear(
+                    "shared_gate_up", shared.gate_up_proj, self.widths, **facts
+                )
+                ll.build_linear("shared_down", shared.down_proj, self.widths, **facts)
         for mlp in self.dense.values():
             ll.build_linear("dense_down", mlp.down_proj, self.widths, **facts)
         from sgl_nvidia_mega.glm5_3 import units
@@ -380,6 +389,24 @@ def dense_forward(mlp, x: torch.Tensor) -> torch.Tensor:
     return ll.linear("dense_down", mlp.down_proj, h)
 
 
+def shared_reason(mlp) -> Optional[str]:
+    """Why a MoE layer's shared expert keeps ``shared_experts(x)`` instead of
+    ``shared_forward`` (None: it is the plain BF16 ``DeepseekV2MLP`` path)."""
+    return dense_reason(mlp.shared_experts)
+
+
+def shared_forward(shared, x: torch.Tensor) -> torch.Tensor:
+    """The shared expert's un-reduced output (its ``down_proj`` does not reduce; the
+    next hop sums it): ``DeepseekV2MLP.forward``'s plain path with both GEMMs on
+    ``ll.linear``, which runs the module's own quant method, as the module call does,
+    at the rows the plan does not serve."""
+    from sgl_nvidia_mega.glm5_3 import ll
+
+    gate_up = ll.linear("shared_gate_up", shared.gate_up_proj, x)
+    h = shared.act_fn(gate_up)
+    return ll.linear("shared_down", shared.down_proj, h)
+
+
 def priority_stream(device=None) -> torch.cuda.Stream:
     """A stream of the greatest priority torch offers on ``device`` (lower number =
     higher priority; torch maps an out-of-range request to its highest). Created at
@@ -420,7 +447,10 @@ def moe_forward(
         fp4, sf = quantize_input(x, args)
     gemm2_out, weights, idx = routed_deferred(args, logits, fp4, sf)
     with torch.cuda.stream(side):
-        shared = mlp.shared_experts(x)
+        if shared_reason(mlp) is None:
+            shared = shared_forward(mlp.shared_experts, x)
+        else:
+            shared = mlp.shared_experts(x)
     current.wait_stream(side)
     return DeferredFinalize(gemm2_out, weights, idx, shared, args.top_k)
 

@@ -53,6 +53,8 @@ ROLE_DTYPES = {
     "eh_proj": "bfloat16",
     "lm_head": "bfloat16",
     "q_b": "bfloat16",
+    "shared_gate_up": "bfloat16",
+    "shared_down": "bfloat16",
 }
 ROLES = tuple(ROLE_DTYPES)
 
@@ -130,6 +132,13 @@ PLAN: Tuple[Entry, ...] = (
     # 3-48 rows (04); the sgl-mega stack served it at 1-60. The logits processors of the
     # covered verify step and the fused draft run it (LmHeadMixin).
     Entry("lm_head", (38720, 6144), (_tgv(1, 60),)),
+    # The TP4 shared expert (``ll.moe``, alternate stream). From 17 rows SGLang leaves
+    # FlashInfer's warp split-K for cuBLAS split-K plus a reduce kernel: 6.3-6.4 us
+    # (gate_up) and 3.1 us (down) at 18 and 24 rows, against split-K 64x32/k2 5.15 us and
+    # TGV 2.40 us (GB300, back-to-back calls with cold weights, 3 palindrome sweeps).
+    # Measured at 18 and 24 rows only, hence 17-24; up to 16 rows SGLang's kernel wins.
+    Entry("shared_gate_up", (1024, 6144), (_sk(17, 24, 64, 32, 2, 9),)),
+    Entry("shared_down", (6144, 512), (_tgv(17, 24),)),
     # Deferred (measured, not served by default):
     # TP8 shapes: the TP8 families own these sections at TP8.
     Entry("o_proj", (6144, 2048), (_tgv(1, 96),), preferred=False),

@@ -317,7 +317,7 @@ def test_rubin_gemm_splitk_tactics_fit_one_wave():
             for m in range(r.m_lo, r.m_hi + 1):
                 assert plan.splitk_fits_one_wave(r.tactic, m, n, RUBIN_SMS, 16), (e, m)
                 checked += 1
-    assert checked == 64  # wk | weights_proj at 1-64 rows
+    assert checked == 72  # wk | weights_proj at 1-64 rows, shared gate_up at 17-24
 
 
 def test_splitk_source_on_sm107_is_the_vendored_copy(monkeypatch):
