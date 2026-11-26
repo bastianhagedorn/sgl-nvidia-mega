@@ -11,9 +11,18 @@ def supported_query_width(query_width):
 # sparse validate, the host weights view and the graph policy all read served_request_batches.
 Q8_REQUEST_BATCHES = (1, 2, 3, 4, 5, 6, 7, 8)
 
+# Verify rows (Breq x Q) every row-sized buffer and tactic table is built for: the DCP q
+# mailbox CAP, the sparse-attention workspace (_CP_MAX_ROWS), the o_proj / MoE front / tail
+# mailboxes, the claimed experts and the projection tactics all stop at 64 rows.
+MAX_VERIFY_ROWS = 8 * max(Q8_REQUEST_BATCHES)
+
 
 def served_request_batches(query_width):
-    return Q8_REQUEST_BATCHES if int(query_width) in (5, 8) else (1,)
+    """Breq 1..floor(64 / Q): Q8 serves 1-8 requests, Q5 serves 1-12 (60 rows)."""
+    q = int(query_width)
+    if q not in (5, 8):
+        return (1,)
+    return tuple(range(1, MAX_VERIFY_ROWS // q + 1))
 
 
 def verify_keys(query_width, request_batches):

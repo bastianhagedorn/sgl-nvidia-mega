@@ -1834,7 +1834,13 @@ class K31VerifyQ5(unittest.TestCase):
                 verify_contract.verify_keys(
                     5, verify_contract.served_request_batches(5)
                 ),
-                tuple((b, 5, 5 * b) for b in range(1, 9)),
+                tuple((b, 5, 5 * b) for b in range(1, 13)),
+            )
+            self.assertEqual(
+                verify_contract.verify_keys(
+                    8, verify_contract.served_request_batches(8)
+                ),
+                tuple((b, 8, 8 * b) for b in range(1, 9)),
             )
             for name, change, refused in (
                 ("TP16/DCP1", {"tp_size": 16, "dcp_size": 1}, False),
