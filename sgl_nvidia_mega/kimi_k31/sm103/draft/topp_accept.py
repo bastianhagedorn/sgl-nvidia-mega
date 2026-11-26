@@ -72,9 +72,9 @@ class TopPAccept:
         self.rows_out = torch.zeros(
             (self.max_rows, _RECORD_WORDS), dtype=torch.int32, device=device
         )
-        # per candidate (e or 0, or -1 for a repeated id; its Exp(1) draw)
+        # per candidate (e or 0, or -1 for a repeated id; its Exp(1) draw; q; the token)
         self.cand_e = torch.zeros(
-            (self.max_rows * self.max_candidates * 2,), dtype=torch.float32, device=device
+            (self.max_rows * self.max_candidates * 4,), dtype=torch.float32, device=device
         )
         # [0] requests decided, [1] the call's Philox offset, [2 + b] arrivals of request b; the kernel
         # leaves them reset (and advances [1]).

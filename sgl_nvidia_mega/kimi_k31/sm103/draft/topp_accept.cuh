@@ -96,7 +96,7 @@ struct Params {
 struct __align__(16) Shared {
   // A radix bin's exact mass as two u32 sums of its significands' low / high 12 bits (native SMEM atomics;
   // 2^20 elements of 12 bits fit a u32).
-  uint32_t hist_lo[4][256], hist_hi[4][256];
+  uint2 hist[4][256];  // {low, high} 12-bit significand sums
   float massd[256];
   float red_f[kWarps];
   int red_i[kWarps];
@@ -288,9 +288,9 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
   const int r0 = b * Q;
   const uint2 key = make_uint2(static_cast<uint32_t>(p.seed), static_cast<uint32_t>(p.seed >> 32));
   // The histograms are free here (no peer reads them after the last cluster barrier): per-warp partials.
-  float(*part_r)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.hist_lo[0][0]);
-  float(*part_v)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.hist_lo[2][0]);
-  int(*part_t)[kWarps] = reinterpret_cast<int(*)[kWarps]>(&sh.hist_hi[0][0]);
+  float(*part_r)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.hist[0][0]);
+  float(*part_v)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.hist[1][0]);
+  int(*part_t)[kWarps] = reinterpret_cast<int(*)[kWarps]>(&sh.hist[2][0]);
   // The rows' records, written by other SMs: read through L2.
   if (tid < Q) {
     const RowOut* ro = p.rows_out + r0 + tid;
@@ -342,31 +342,36 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
   for (int j0 = 0; j0 < gamma; j0 += 8) {
     float acc[8], best[8];
     int tok[8];
+    uint32_t active = 0u;
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
       acc[u] = 0.f;
       best[u] = INFINITY;
       tok[u] = INT_MAX;
+      const int j = j0 + u;
+      if (j < gamma && (sh.need_r[j] || sh.need_race[j])) active |= 1u << u;
     }
-#pragma unroll 2
     for (int k = tid; k < K; k += kThreads) {
+      // every row's record first (predicated), then the arithmetic
+      float4 c[8];
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const int j = j0 + u;
-        if (j < gamma && (sh.need_r[j] || sh.need_race[j])) {
-          const float2 c = __ldcg(reinterpret_cast<const float2*>(p.cand_e) + (r0 + j) * K + k);
-          float qk = p.q[b * p.q_sb + j * p.q_sj + k];
-          const int t = static_cast<int>(p.ids[b * p.ids_sb + j * p.ids_sj + k]);
-          if (c.x >= 0.f) {
-            qk = (qk >= 0.f && qk <= 1.f) ? qk : 0.f;
-            const float w = fmaxf(sh.rscale[j] * (c.x * sh.r_inv[j]) - qk, 0.f);
-            acc[u] += w;
-            if (w > 0.f) {
-              const float v = __fdividef(c.y, w);
-              if (v < best[u] || (v == best[u] && t < tok[u])) {
-                best[u] = v;
-                tok[u] = t;
-              }
+        c[u] = (active >> u) & 1u ? __ldcg(reinterpret_cast<const float4*>(p.cand_e) + (r0 + j) * K + k)
+                                  : make_float4(-1.f, 0.f, 0.f, 0.f);
+      }
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int j = j0 + u;
+        if (c[u].x >= 0.f) {
+          const float w = fmaxf(sh.rscale[j] * (c[u].x * sh.r_inv[j]) - c[u].z, 0.f);
+          acc[u] += w;
+          if (w > 0.f) {
+            const float v = __fdividef(c[u].y, w);
+            const int t = __float_as_int(c[u].w);
+            if (v < best[u] || (v == best[u] && t < tok[u])) {
+              best[u] = v;
+              tok[u] = t;
             }
           }
         }
@@ -464,10 +469,7 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
   const uint2 key = make_uint2(static_cast<uint32_t>(p.seed), static_cast<uint32_t>(p.seed >> 32));
   PROF(0);
 
-  for (int i = tid; i < 4 * 256; i += kThreads) {
-    (&sh.hist_lo[0][0])[i] = 0u;
-    (&sh.hist_hi[0][0])[i] = 0u;
-  }
+  for (int i = tid; i < 4 * 256; i += kThreads) (&sh.hist[0][0])[i] = make_uint2(0u, 0u);
   if (tid == 0) {
     sh.prefix = 0u;
     sh.base = 0.f;
@@ -556,8 +558,8 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
           if ((bits >> pshift) == prefix) {
             const uint32_t sig = significand(bits);
             const uint32_t d = (bits >> dshift) & dmask;
-            atomicAdd(&sh.hist_lo[level][d], sig & 0xFFFu);
-            atomicAdd(&sh.hist_hi[level][d], sig >> 12);
+            atomicAdd(&sh.hist[level][d].x, sig & 0xFFFu);
+            atomicAdd(&sh.hist[level][d].y, sig >> 12);
           }
         }
       } else {
@@ -571,8 +573,8 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
             if (v[u] >= floor_e && v[u] > 0.f && (bits >> pshift) == prefix) {
               const uint32_t sig = significand(bits);
               const uint32_t d = (bits >> dshift) & dmask;
-              atomicAdd(&sh.hist_lo[level][d], sig & 0xFFFu);
-              atomicAdd(&sh.hist_hi[level][d], sig >> 12);
+              atomicAdd(&sh.hist[level][d].x, sig & 0xFFFu);
+              atomicAdd(&sh.hist[level][d].y, sig >> 12);
               if (level == 0) {
                 const uint32_t slot = atomicAdd(&sh.list_n, 1u);
                 if (slot < static_cast<uint32_t>(kList)) sh.list[slot] = i0 + u * kThreads;
@@ -587,9 +589,10 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
       const int nb = level == 3 ? 128 : 256;
       for (int t = tid; t < nb; t += kThreads) {
         unsigned long long tot = 0ull;
+#pragma unroll
         for (int r = 0; r < C; ++r) {
-          tot += static_cast<unsigned long long>(*cluster.map_shared_rank(&sh.hist_lo[level][t], r));
-          tot += static_cast<unsigned long long>(*cluster.map_shared_rank(&sh.hist_hi[level][t], r)) << 12;
+          const uint2 h = *cluster.map_shared_rank(&sh.hist[level][t], r);
+          tot += static_cast<unsigned long long>(h.x) + (static_cast<unsigned long long>(h.y) << 12);
         }
         const int ex = level == 0 ? t : static_cast<int>(binade);
         sh.massd[t] = ldexpf(static_cast<float>(tot), max(ex, 1) - 150);
@@ -613,41 +616,50 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
 
   RowOut* ro = p.rows_out + row;
   if (draft_row) {
-    // The next draft token's e and q, then the candidates claimed out of the race.
+    // The next draft token's e (its owner CTA), then the candidates claimed out of the race; the claim of the
+    // draft token itself records its q.
     const int64_t x = p.tokens[b * p.tok_sb + j + 1];
     const int64_t* idrow = p.ids + b * p.ids_sb + j * p.ids_sj;
-    if (x >= lo && x < lo + n) {
-      const float ev = e[x - lo];
-      ro->ex = ev >= thr ? ev : 0.f;
-    }
-    if (rank == 0) {
-      if (tid == 0) sh.qk = INT_MAX;
-      __syncthreads();
-      for (int k = tid; k < K; k += kThreads)
-        if (idrow[k] == x) atomicMin(&sh.qk, k);
-      __syncthreads();
-      if (tid == 0) {
-        ro->qx = sh.qk < K ? p.q[b * p.q_sb + j * p.q_sj + sh.qk] : 0.f;
-        if (x < 0 || x >= p.vocab) ro->ex = 0.f;
+    const float* qrow = p.q + b * p.q_sb + j * p.q_sj;
+    if (tid == 0) {
+      if (x >= lo && x < lo + n) {
+        const float ev = e[x - lo];
+        ro->ex = ev >= thr ? ev : 0.f;
+        ro->qx = 0.f;
+      } else if (rank == 0 && (x < 0 || x >= p.vocab)) {
+        ro->ex = 0.f;
+        ro->qx = 0.f;
       }
     }
     __syncthreads();
     // (e if in the set else 0, or -1 for a repeated id; the candidate's Exp(1) for the decision's race: its
-    // token's own draw, which the non-candidate race below skips)
-    float2* ce = reinterpret_cast<float2*>(p.cand_e) + static_cast<int64_t>(row) * K;
-    for (int k = tid; k < K; k += kThreads) {
-      const int64_t c = idrow[k];
-      if (c >= lo && c < lo + n) {
-        const uint32_t old = atomicExch(reinterpret_cast<uint32_t*>(e + (c - lo)), kMark);
-        const float ev = __uint_as_float(old);
-        float2 rec = make_float2(-1.f, 0.f);
-        if (old != kMark) {
-          rec.x = ev >= thr ? ev : 0.f;
-          rec.y = exp1(philox(make_uint4(static_cast<uint32_t>(c), static_cast<uint32_t>(row), offset, kRaceTag), key).x);
+    // token's own draw, which the non-candidate race below skips; q (0 outside [0, 1]); the token)
+    float4* ce = reinterpret_cast<float4*>(p.cand_e) + static_cast<int64_t>(row) * K;
+    for (int k0 = tid; k0 < K; k0 += 4 * kThreads) {
+      int64_t cs[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) cs[u] = k0 + u * kThreads < K ? idrow[k0 + u * kThreads] : -2;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int k = k0 + u * kThreads;
+        const int64_t c = cs[u];
+        if (c >= lo && c < lo + n) {
+          const uint32_t old = atomicExch(reinterpret_cast<uint32_t*>(e + (c - lo)), kMark);
+          float4 rec = make_float4(-1.f, 0.f, 0.f, 0.f);
+          if (old != kMark) {
+            const float ev = __uint_as_float(old);
+            float qk = qrow[k];
+            qk = (qk >= 0.f && qk <= 1.f) ? qk : 0.f;
+            rec = make_float4(
+                ev >= thr ? ev : 0.f,
+                exp1(philox(make_uint4(static_cast<uint32_t>(c), static_cast<uint32_t>(row), offset, kRaceTag), key).x),
+                qk, __int_as_float(static_cast<int>(c)));
+            if (c == x) ro->qx = qrow[k];
+          }
+          ce[k] = rec;
+        } else if (rank == 0 && c != -2 && (c < 0 || c >= p.vocab)) {
+          ce[k] = make_float4(-1.f, 0.f, 0.f, 0.f);
         }
-        ce[k] = rec;
-      } else if (rank == 0 && (c < 0 || c >= p.vocab)) {
-        ce[k] = make_float2(-1.f, 0.f);
       }
     }
     __syncthreads();
@@ -778,7 +790,7 @@ struct Binding {
     RuntimeCheck(is_type(accept_len, kDLInt, 32) && accept_len.numel() >= bs, "accept_len [bs] int32");
     RuntimeCheck(is_type(bonus, kDLInt, 64) && bonus.numel() >= bs, "bonus [bs] int64");
     RuntimeCheck(is_type(rows_out, kDLInt, 32) && rows_out.numel() >= rows * 8, "rows_out [rows, 8] int32");
-    RuntimeCheck(is_type(cand_e, kDLFloat, 32) && cand_e.numel() >= rows * K * 2, "cand_e [rows * K * 2] FP32");
+    RuntimeCheck(is_type(cand_e, kDLFloat, 32) && cand_e.numel() >= rows * K * 4, "cand_e [rows * K * 4] FP32");
     RuntimeCheck(is_type(counters, kDLInt, 32) && counters.numel() >= 2 + bs, "counters [2 + bs] int32");
     RuntimeCheck(cluster == 8 || cluster == 16, "cluster 8 or 16");
     const int64_t slice = ((vocab + cluster - 1) / cluster + 3) / 4 * 4;
