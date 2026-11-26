@@ -69,6 +69,11 @@ __device__ __forceinline__ void st_peer_f32(const void* p, uint32_t rank, float 
   asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(a) : "r"(smem_addr(p)), "r"(rank));
   asm volatile("st.relaxed.cluster.shared::cluster.f32 [%0], %1;\n" ::"r"(a), "f"(v) : "memory");
 }
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(smem_addr(p)));
+}
 __device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                          uint32_t b0, uint32_t b1) {
   asm volatile(
@@ -227,26 +232,30 @@ __global__ void __launch_bounds__(kThreads, 2) index_front_kernel(const __grid_c
       for (int i = 0; i < kQaChunks; ++i) {
         const int k0 = (i * 32 + lane) * 8;
         const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&xa[h][i]);
+        const uint4 wv = *reinterpret_cast<const uint4*>(&s.wqa[k0]);
+        const __nv_bfloat16* wqa = reinterpret_cast<const __nv_bfloat16*>(&wv);
         __align__(16) __nv_bfloat16 o[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j)
-          o[j] = r < p.rows ? __float2bfloat16_rn(__bfloat162float(e[j]) * rr * __bfloat162float(s.wqa[k0 + j]))
+          o[j] = r < p.rows ? __float2bfloat16_rn(__bfloat162float(e[j]) * rr * __bfloat162float(wqa[j]))
                             : __float2bfloat16_rn(0.f);
         *reinterpret_cast<uint4*>(&s.x[local][k0 * 2]) = *reinterpret_cast<const uint4*>(o);
       }
     }
     __syncthreads();
     // Warp w reduces K columns [192 w, 192 w + 192) of the 16 (wq_b rows) x 16 (tile rows) product.
+    // Fragments by ldmatrix (8x8 matrices; lane l addresses row l % 8 of matrix l / 8): A = wq_b rows {0-7, 8-15} x
+    // K {k0, k0 + 8} in (a0, a1, a2, a3) order; B = tile rows {0-7, 8-15} x K {k0, k0 + 8} as (b0, b1) per N tile.
     float d0[4] = {0.f, 0.f, 0.f, 0.f}, d1[4] = {0.f, 0.f, 0.f, 0.f};
+    const int lm = lane >> 3, li = lane & 7;
 #pragma unroll
     for (int ks = 0; ks < kLora / kWarps / 16; ++ks) {
       const int k0 = warp * (kLora / kWarps) + ks * 16;
-      auto wq = [&](int r, int k) { return *reinterpret_cast<const uint32_t*>(&s.wq[r][k * 2]); };
-      auto xs = [&](int r, int k) { return *reinterpret_cast<const uint32_t*>(&s.x[r][k * 2]); };
-      const uint32_t a0 = wq(g, k0 + 2 * qd), a1 = wq(g + 8, k0 + 2 * qd);
-      const uint32_t a2 = wq(g, k0 + 8 + 2 * qd), a3 = wq(g + 8, k0 + 8 + 2 * qd);
-      mma_bf16(d0, a0, a1, a2, a3, xs(g, k0 + 2 * qd), xs(g, k0 + 8 + 2 * qd));
-      mma_bf16(d1, a0, a1, a2, a3, xs(g + 8, k0 + 2 * qd), xs(g + 8, k0 + 8 + 2 * qd));
+      uint32_t a[4], b[4];
+      ldmatrix_x4(a, &s.wq[li + 8 * (lm & 1)][(k0 + 8 * (lm >> 1)) * 2]);
+      ldmatrix_x4(b, &s.x[li + 8 * (lm >> 1)][(k0 + 8 * (lm & 1)) * 2]);
+      mma_bf16(d0, a[0], a[1], a[2], a[3], b[0], b[1]);
+      mma_bf16(d1, a[0], a[1], a[2], a[3], b[2], b[3]);
     }
     __syncthreads();  // every warp has read the tile: its buffer now holds the partials
     float* part = reinterpret_cast<float*>(&s.x[0][0]);  // [warp][wq row][tile row]
