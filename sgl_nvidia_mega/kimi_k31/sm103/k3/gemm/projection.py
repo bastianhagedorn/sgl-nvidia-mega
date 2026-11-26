@@ -76,6 +76,17 @@ SM103_TP16_TACTICS = {
     ("mla", 2880, 8): (128, 8, 4, 6),
     ("kda", 3208, 8): (64, 8, 2, 12),
 }
+# The K3.1 sparse verify's folded projection ([qkv-a | gate | wk | weights_proj | pad], verify_binding.
+# folded_index_layout) takes its unfolded pitch's tactic: same M tile and split K, so the [qkv-a | gate] columns are
+# bitwise those of the unfolded projection (split-K reduction order is per output column).
+_FOLDED_PITCHES = {3648: 3840, 2880: 3072}
+SM103_TP16_TACTICS.update(
+    {
+        (kind, _FOLDED_PITCHES[rows], batch): tactic
+        for (kind, rows, batch), tactic in tuple(SM103_TP16_TACTICS.items())
+        if kind == "mla" and rows in _FOLDED_PITCHES
+    }
+)
 # GB300 (SM103) TP8 overrides keyed by (kind, per-rank rows, batch rows) for the Q8 Breq 3/5/6/7 widths, from a TP8
 # projection sweep (cold L2, the projection kernel gate): the N8 fallback rereads the weights per 8 rows
 # and was 2.2-4.2x slower. Not bitwise vs the fallback (split K differs).
@@ -89,6 +100,13 @@ SM103_TP8_TACTICS = {
     ("kda", 6288, 48): (64, 48, 1, 8),
     ("kda", 6288, 56): (64, 64, 1, 7),
 }
+SM103_TP8_TACTICS.update(
+    {
+        (kind, _FOLDED_PITCHES[rows], batch): tactic
+        for (kind, rows, batch), tactic in tuple(SM103_TP8_TACTICS.items())
+        if kind == "mla" and rows in _FOLDED_PITCHES
+    }
+)
 _SM103_TP16_LOGGED: set = set()
 logger = logging.getLogger(__name__)
 

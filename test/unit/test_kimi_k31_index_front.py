@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Kimi K3.1 sparse verify's folded index front on CPU: the folded projection layout the plugin asks SGLang for
+(verify_binding.folded_index_layout / FOLD_INDEX_PROJECTION), the build's check that the folded rows are the
+indexer's own wk / weights_proj storage (verify_spec._projection_layout), the folded pitch's projection tactics
+(the unfolded pitch's, so [qkv-a | gate] stays bitwise), and that a folded profile runs no separate index-K writer
+or gate GEMM. The kernel (sm103/dsa/index_front.cuh) is checked on a GB300 against the stock chain it replaces and in
+serving (declared tolerance: only FP32 summation orders and the GEMM producing key/gate differ)."""
+
+import importlib
+import os
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from sgl_nvidia_mega.kimi_k31 import verify_binding  # noqa: E402
+
+try:
+    from sgl_nvidia_mega.kimi_k31 import verify_spec
+except ImportError as error:  # SGLang or CUDA-side imports missing on this runner
+    verify_spec = None
+    SPEC_SKIP = str(error)
+else:
+    SPEC_SKIP = ""
+
+try:
+    from sgl_nvidia_mega.kimi_k31.sm103.k3.gemm import projection
+except ImportError as error:  # CuTe DSL missing on this runner
+    projection = None
+    PROJ_SKIP = str(error)
+else:
+    PROJ_SKIP = ""
+
+try:
+    from sgl_nvidia_mega.kimi_k31.dsa import verify as dsa_verify
+except ImportError as error:
+    dsa_verify = None
+    DSA_SKIP = str(error)
+else:
+    DSA_SKIP = ""
+
+
+class FoldedLayout(unittest.TestCase):
+    def test_tp8_and_tp16_rows(self):
+        self.assertEqual(verify_binding.folded_index_layout(3648), (3648, 3776, 3840))
+        self.assertEqual(verify_binding.folded_index_layout(2880), (2880, 3008, 3072))
+
+    def test_rows_are_whole_projection_tiles(self):
+        for base in (3648, 2880):
+            rows = verify_binding.folded_index_layout(base)[2]
+            self.assertEqual(rows % verify_binding.FOLDED_ROW_ALIGN, 0)
+            self.assertGreaterEqual(rows, base + 160)
+
+    def test_switch(self):
+        for value, expected in (("0", False), ("1", True), (None, True)):
+            env = dict(os.environ)
+            env.pop("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", None)
+            if value is not None:
+                env["SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT"] = value
+            with patch.dict(os.environ, env, clear=True):
+                module = importlib.reload(verify_binding)
+                self.assertIs(module.FOLD_INDEX_PROJECTION, expected)
+        importlib.reload(verify_binding)
+
+
+def _records(packed_rows, *, fold, wk_view=True, gate_view=True, layers=2):
+    records = []
+    for i in range(layers):
+        packed = torch.empty(packed_rows, 7168, dtype=torch.bfloat16)
+        if fold:
+            wk = packed[3648:3776] if wk_view else torch.empty(128, 7168, dtype=torch.bfloat16)
+            gate = packed[3776:3808] if gate_view else torch.empty(32, 7168, dtype=torch.bfloat16)
+        else:
+            wk = torch.empty(128, 7168, dtype=torch.bfloat16)
+            gate = torch.empty(32, 7168, dtype=torch.bfloat16)
+        attention = (packed,) + (None,) * 6 + (wk, None, None, None, gate)
+        records.append(types.SimpleNamespace(layer_id=i, attention_kind=0, attention=attention))
+    records.append(types.SimpleNamespace(layer_id=layers, attention_kind=1, attention=(None,)))
+    return types.SimpleNamespace(layers=tuple(records))
+
+
+@unittest.skipIf(verify_spec is None, f"verify_spec unavailable: {SPEC_SKIP}")
+class ProjectionLayout(unittest.TestCase):
+    def setUp(self):
+        parallel = types.SimpleNamespace(tp_size=8)
+        self.patch = patch("sglang.srt.runtime_context.get_parallel", return_value=parallel)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+
+    def test_unfolded(self):
+        self.assertEqual(verify_spec._projection_layout(_records(3648, fold=False)), (3648, None))
+
+    def test_folded(self):
+        rows, front = verify_spec._projection_layout(_records(3840, fold=True))
+        self.assertEqual((rows, front), (3840, (3648, 3776)))
+
+    def test_folded_rows_must_be_the_indexer_storage(self):
+        with self.assertRaisesRegex(ValueError, "not the indexer's wk"):
+            verify_spec._projection_layout(_records(3840, fold=True, wk_view=False))
+
+    def test_unknown_width(self):
+        with self.assertRaisesRegex(ValueError, "folded 3840"):
+            verify_spec._projection_layout(_records(3808, fold=False))
+
+    def test_layers_must_agree(self):
+        weights = _records(3840, fold=True)
+        other = _records(3648, fold=False)
+        mixed = types.SimpleNamespace(layers=weights.layers[:1] + other.layers)
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            verify_spec._projection_layout(mixed)
+
+    def test_row_view(self):
+        packed = torch.empty(3840, 7168, dtype=torch.bfloat16)
+        self.assertTrue(verify_spec._row_view_of(packed[3776:3808], packed, 3776, (32, 7168)))
+        self.assertFalse(verify_spec._row_view_of(packed[3775:3807], packed, 3776, (32, 7168)))
+        self.assertFalse(verify_spec._row_view_of(packed[3776:3808].clone(), packed, 3776, (32, 7168)))
+
+
+@unittest.skipIf(projection is None, f"projection unavailable: {PROJ_SKIP}")
+class FoldedTactics(unittest.TestCase):
+    def test_folded_pitch_takes_the_unfolded_tactic(self):
+        widths = {5 * b for b in range(1, 9)} | {8 * b for b in range(1, 9)}
+        with patch("torch.cuda.get_device_capability", return_value=(10, 3)):
+            for base, folded in ((3648, 3840), (2880, 3072)):
+                for batch in sorted(widths):
+                    self.assertEqual(
+                        projection.projection_tactic("mla", batch, None, rows=folded),
+                        projection.projection_tactic("mla", batch, None, rows=base),
+                        (base, folded, batch),
+                    )
+
+
+@unittest.skipIf(dsa_verify is None, f"dsa.verify unavailable: {DSA_SKIP}")
+class FoldedProfiles(unittest.TestCase):
+    def _writer(self, front):
+        calls = []
+        base = types.SimpleNamespace(run=lambda hidden, slots: calls.append("stock writer"))
+        core = types.SimpleNamespace(
+            step=types.SimpleNamespace(sparse=1),
+            front=front,
+            index_stream=None,
+            gate_stream=None,
+        )
+        writer = object.__new__(dsa_verify.SparseVerifyIndexKey)
+        writer.base, writer.core, writer.packed_weight = base, core, None
+        return writer, calls
+
+    def test_folded_sparse_step_runs_no_writer(self):
+        writer, calls = self._writer(front=True)
+        with patch("torch.cuda.current_stream", side_effect=AssertionError("launched")):
+            self.assertIsNone(writer.run(torch.empty(5, 7168), torch.empty(5, dtype=torch.int64)))
+        self.assertEqual(calls, [])
+
+    def test_dense_step_keeps_the_stock_writer(self):
+        writer, calls = self._writer(front=True)
+        writer.core.step = types.SimpleNamespace(sparse=0)
+        writer.run(torch.empty(5, 7168), torch.empty(5, dtype=torch.int64))
+        self.assertEqual(calls, ["stock writer"])
+
+    def test_folded_profile_gates_nothing(self):
+        profile = object.__new__(dsa_verify.PreparedSparseVerifyMla)
+        profile.step = types.SimpleNamespace(sparse=1)
+        profile.fused_index, profile.front = False, True
+        profile.index_projection = types.SimpleNamespace(
+            prepare_gate=lambda hidden: self.fail("gate GEMM on a folded profile")
+        )
+        profile.prepare_gate(torch.empty(5, 7168))
+
+    def test_both_dcp_paths_feed_the_front_the_rank_local_slots(self):
+        src = (ROOT / "sgl_nvidia_mega/kimi_k31/dsa/verify.py").read_text()
+        self.assertEqual(
+            src.count("self.index_projection.run(\n                    projected, self.index_cache, write_slots\n"),
+            2,
+        )
+        self.assertEqual(src.count("if not self.packed_index_gate and not self.front:"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

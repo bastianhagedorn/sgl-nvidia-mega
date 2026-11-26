@@ -83,6 +83,49 @@ def _disaggregation_reasons(cfg):
     return reasons
 
 
+def _row_view_of(tensor, packed, row, shape):
+    """Whether ``tensor`` is the ``shape`` row block of ``packed`` starting at ``row``."""
+    return (
+        tuple(tensor.shape) == shape
+        and tensor.dtype == packed.dtype
+        and tensor.stride() == packed.stride()
+        and tensor.data_ptr()
+        == packed.data_ptr() + row * packed.stride(0) * packed.element_size()
+    )
+
+
+def _projection_layout(weights):
+    """(MLA projection rows, (index-key row, head-gate row) or None) of the host's packed MLA projections: the
+    [qkv-a | gate] packing, or (verify_binding.FOLD_INDEX_PROJECTION) the folded [qkv-a | gate | wk | weights_proj |
+    pad] one, whose wk rows must be the indexer's own Parameter storage."""
+    from sgl_nvidia_mega.kimi_k31.k3.projection_storage import mla_pitch, rank_heads
+
+    from .verify_binding import folded_index_layout
+
+    mla = [r for r in weights.layers if r.attention_kind == 0]
+    rows = {int(r.attention[0].shape[0]) for r in mla}
+    if len(rows) != 1:
+        raise ValueError(f"K31 verify MLA projections disagree in rows: {sorted(rows)}")
+    rows = rows.pop()
+    from sglang.srt.runtime_context import get_parallel
+
+    base = mla_pitch(rank_heads(int(get_parallel().tp_size)))
+    if rows == base:
+        return rows, None
+    key, gate, folded = folded_index_layout(base)
+    if rows != folded:
+        raise ValueError(
+            f"K31 verify MLA projection has {rows} rows: [qkv-a | gate] is {base}, folded {folded}"
+        )
+    for record in mla:
+        a = record.attention
+        if not _row_view_of(a[7], a[0], key, (128, 7168)):
+            raise ValueError(
+                f"layer {record.layer_id}: the folded projection's index-key rows are not the indexer's wk"
+            )
+    return rows, (key, gate)
+
+
 class BuiltK31Verify:
     tensor_binding_kind = 31
     draft_sampler = None
@@ -120,6 +163,7 @@ class BuiltK31Verify:
             self.widths,
         )
         model = WeightModel(weights)
+        mla_rows, self.folded_index = _projection_layout(weights)
         self.resources = build_resources(
             model,
             context_length=min(2048, weights.context_length),
@@ -128,6 +172,7 @@ class BuiltK31Verify:
             query_widths=(self.query_width,),
             packed_projection_weights=tuple(model.packed),
             batches=self.widths,
+            mla_pitch=mla_rows,
         )
         self.indexers = {}
         for layer in self.resources.layers:

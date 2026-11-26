@@ -3,11 +3,28 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
 
 from .verify_contract import served_request_batches
+
+# Read by SGLang's sparse verify binding (optional read, False when absent): pack each MLA layer's indexer wk
+# [128, 7168] and weights_proj [32, 7168] after [qkv-a | gate] in the verify projection's one allocation (padded to
+# FOLDED_ROW_ALIGN rows), so one GEMM produces the index key and the head gate (dsa/verify.py's folded index front).
+# SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT=0 keeps the unfolded [qkv-a | gate] packing and the separate index chain
+# (development A/B switch).
+FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") != "0"
+FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
+
+
+def folded_index_layout(mla_rows: int) -> tuple[int, int, int]:
+    """(key row, gate row, packed rows) of the folded [qkv-a | gate | wk | weights_proj | pad] projection after
+    ``mla_rows`` rows of [qkv-a | gate]: (3648, 3776, 3840) at TP8, (2880, 3008, 3072) at TP16."""
+    key, gate = mla_rows, mla_rows + 128
+    rows = gate + 32
+    return key, gate, rows + (-rows % FOLDED_ROW_ALIGN)
 
 
 @dataclass(frozen=True)

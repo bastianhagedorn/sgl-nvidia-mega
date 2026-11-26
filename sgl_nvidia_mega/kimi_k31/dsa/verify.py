@@ -383,12 +383,24 @@ class PreparedSparseVerifyMla:
         scratch=None,
         exchange=None,
         mailbox=None,
+        front=None,
     ):
         self.base = base
-        # Up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head gate from
-        # the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
-        self.fused_index = rows <= 8
-        if self.fused_index:
+        # ``front`` (index-K weights, key column, gate column): the projection is folded (it carries wk and
+        # weights_proj), and one FusedIndexFront kernel (sm103/dsa/index_front.py, 1-64 rows) stores the index keys
+        # and computes the index query from the projected row; no index-K writer, gate GEMM or stock chain runs.
+        self.front = front is not None
+        # Otherwise, up to 8 rows the index query is decode's one-kernel FusedIndexQuery (same rounding points, head
+        # gate from the layer input); it is built for 1-8 rows (sm103/dsa/index_q.py), wider steps run the stock chain.
+        self.fused_index = not self.front and rows <= 8
+        if self.front:
+            from ..sm103.dsa.index_front import FusedIndexFront
+
+            key, key_col, gate_col = front
+            self.index_projection = FusedIndexFront(
+                weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch
+            )
+        elif self.fused_index:
             from ..sm103.dsa.index_q import FusedIndexQuery
 
             self.index_projection = FusedIndexQuery(weights, rows)
@@ -550,7 +562,12 @@ class PreparedSparseVerifyMla:
         )
 
     def prepare_gate(self, hidden):
-        if self.step is not None and self.step.sparse and not self.fused_index:
+        if (
+            self.step is not None
+            and self.step.sparse
+            and not self.fused_index
+            and not self.front
+        ):
             self.index_projection.prepare_gate(hidden)
 
     def run(
@@ -609,7 +626,8 @@ class PreparedSparseVerifyMla:
         # for the input projection here; main MLA query is independent of it.
         self.index_stream.wait_stream(main)
         # The packed writer runs ahead of the index query on the index stream; otherwise the gate stream writes the gate.
-        if not self.packed_index_gate:
+        # The folded front reads both from the projection.
+        if not self.packed_index_gate and not self.front:
             self.index_stream.wait_stream(self.gate_stream)
         mq(*args, *b.query_views, s)
         early = dcp and self.early_gather(rows)
@@ -617,7 +635,11 @@ class PreparedSparseVerifyMla:
             self.gather_query(b.query_scratch[:rows], rows)
             self._q_gathered.record()
         with torch.cuda.stream(self.index_stream):
-            if self.fused_index:
+            if self.front:
+                iq, gates = self.index_projection.run(
+                    projected, self.index_cache, write_slots
+                )
+            elif self.fused_index:
                 # Not run_copy: copying the MLA query would order MlaQuery before the indexer.
                 iq, gates = self.index_projection.run(self.hidden, projected)
             else:
@@ -674,11 +696,15 @@ class PreparedSparseVerifyMla:
         s = stream(b.device)
         main = torch.cuda.current_stream(b.device)
         self.index_stream.wait_stream(main)
-        if not self.packed_index_gate:
+        if not self.packed_index_gate and not self.front:
             self.index_stream.wait_stream(self.gate_stream)
         mbox.query(b, rows, q, projected, cache, write_slots, s)
         with torch.cuda.stream(self.index_stream):
-            if self.fused_index:
+            if self.front:
+                iq, gates = self.index_projection.run(
+                    projected, self.index_cache, write_slots
+                )
+            elif self.fused_index:
                 iq, gates = self.index_projection.run(self.hidden, projected)
             else:
                 iq, gates = self.index_projection.project_query(projected)
@@ -699,7 +725,7 @@ class SparseVerifyIndexKey:
     def __init__(self, base, core):
         self.base, self.core = base, core
         self.packed_weight = None
-        if core.selection.rows == 8:
+        if core.selection.rows == 8 and not core.front:
             # Preparation only. Both outputs retain the stock BF16 GEMM rounding.
             self.packed_weight = torch.cat(
                 (base.weights.projection, core.index_projection.weights.gate), dim=0
@@ -720,6 +746,8 @@ class SparseVerifyIndexKey:
     def run(self, hidden, slots):
         if self.core.step is None or not self.core.step.sparse:
             return self.base.run(hidden, slots)
+        if self.core.front:
+            return  # the index front stores this step's keys from the folded projection
         side = self.core.index_stream
         gate = self.core.gate_stream
         main = torch.cuda.current_stream(hidden.device)
@@ -762,6 +790,7 @@ class MultiSparseVerifyMla:
         split=None,
         exchange=None,
         mailbox=None,
+        front=None,
     ):
         self.base = base
         split = split or {}
@@ -777,6 +806,7 @@ class MultiSparseVerifyMla:
                 scratch=scratch,
                 exchange=exchange,
                 mailbox=mailbox,
+                front=front,
             )
             for rows in widths
         }
@@ -863,6 +893,17 @@ class BuiltSparseVerify(BuiltK31Verify):
                     _deadline_ns(deadline_s),
                 )
             mla_index += 1
+            front = None
+            if self.folded_index is not None:
+                from ..verify_spec import _row_view_of
+
+                key_row, gate_row = self.folded_index
+                if not _row_view_of(a[11], a[0], gate_row, (32, 7168)):
+                    raise ValueError(
+                        f"layer {record.layer_id}: the folded projection's gate rows are not the indexer's "
+                        "weights_proj"
+                    )
+                front = (self.indexers[record.layer_id].weights, key_row, gate_row)
             core = MultiSparseVerifyMla(
                 attention.core,
                 IndexWeights(a[10], a[11], a[1], sc[0]),
@@ -871,6 +912,7 @@ class BuiltSparseVerify(BuiltK31Verify):
                 self.split,
                 self.exchange,
                 mailbox,
+                front,
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core
@@ -993,10 +1035,18 @@ class BuiltSparseVerify(BuiltK31Verify):
             self._prepare_split(view)
         result = super().run_verify(embeddings, view)
         key = (view.batch_requests, view.query_width)
+        front = view.sparse and any(c.active.front for c in self.sparse_cores.values())
         fused = view.sparse and any(
             c.active.fused_index for c in self.sparse_cores.values()
         )
-        if fused and key not in self._fused_logged:  # engagement tag for A/B runs
+        if front and key not in self._fused_logged:  # engagement tag for A/B runs
+            logger.info(
+                "NVIDIA megakernel: sparse verify index front FusedIndexFront (folded wk/weights_proj "
+                "projection, in-kernel index-K LayerNorm + FP8 store) Breq=%d Q=%d",
+                *key,
+            )
+            self._fused_logged.add(key)
+        elif fused and key not in self._fused_logged:  # engagement tag for A/B runs
             logger.info(
                 "NVIDIA megakernel: sparse verify index query FusedIndexQuery Breq=%d Q=%d",
                 *key,
