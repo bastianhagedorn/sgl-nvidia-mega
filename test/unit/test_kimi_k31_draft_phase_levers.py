@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """CPU tests of the K3.1 DFlash draft phase levers:
 
+- the routed experts' plan copy at TP8 5-7 rows (sm103/k3/moe/experts.py ``plan_b8``);
 - the candidate-pool head's split-K lm_head GEMM tactic (dflash/head.py ``vocab_tactic``)
   and its place in the draft graph's tail hook (dflash/corrector.py: the GEMM first, the
   corrector's input projections forked after it, then the selections);
@@ -17,7 +18,43 @@ from unittest.mock import patch
 import pytest
 import torch
 
+experts = pytest.importorskip("sgl_nvidia_mega.kimi_k31.sm103.k3.moe.experts")
 head = pytest.importorskip("sgl_nvidia_mega.kimi_k31.dflash.head")
+
+
+# ---- the plan copy
+
+
+@pytest.mark.parametrize("batch", [5, 6, 7, 8])
+def test_tp8_five_to_eight_rows_copy_the_plan(batch):
+    assert experts.plan_b8(8, batch)
+
+
+@pytest.mark.parametrize("tp, batch", [(8, 1), (8, 4), (8, 9), (16, 8), (16, 5)])
+def test_other_batches_quantize_per_cta(tp, batch):
+    assert not experts.plan_b8(tp, batch)
+
+
+def test_the_plan_copy_rows_switch(monkeypatch):
+    assert experts.PLAN_COPY_ROWS == {8: (5, 6, 7)}
+    monkeypatch.setattr(experts, "PLAN_COPY_ROWS", {8: ()})
+    assert experts.plan_b8(8, 8) and not experts.plan_b8(8, 5)
+
+
+def test_the_plan_copy_rows_env_parses_rows_below_eight():
+    import subprocess
+    import sys
+
+    code = (
+        "from sgl_nvidia_mega.kimi_k31.sm103.k3.moe import experts as e; "
+        "print(e.PLAN_COPY_ROWS[8])"
+    )
+    for value, rows in (("", "()"), ("5", "(5,)"), ("5,7,8,0", "(5, 7)")):
+        env = dict(__import__("os").environ, SGLANG_NVIDIA_MEGAKERNEL_PLAN_COPY_ROWS=value)
+        out = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+        )
+        assert out.stdout.strip().splitlines()[-1] == rows
 
 
 # ---- the head's GEMM tactic

@@ -273,9 +273,9 @@ class PersistentExperts:
         mode = "twoshot" if twoshot else bool(publish)
         grouped = pregrouped(self.tp, batch, verify)
         planned_b8 = planned and plan_b8(self.tp, batch)
-        if planned_b8 and not _PLAN_B8_LOGGED:  # once, not per layer
-            _PLAN_B8_LOGGED.append(True)
-            logger.info("NVIDIA megakernel: TP8 B8 routed experts read the plan")
+        if planned_b8 and batch not in _PLAN_B8_LOGGED:  # once per batch, not per layer
+            _PLAN_B8_LOGGED.append(batch)
+            logger.info("NVIDIA megakernel: TP8 B%d routed experts read the plan", batch)
         if not grouped and not _PREWAIT_LOGGED:
             _PREWAIT_LOGGED.append(True)
             logger.info(

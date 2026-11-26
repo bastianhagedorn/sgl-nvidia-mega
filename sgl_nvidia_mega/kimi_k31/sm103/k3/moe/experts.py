@@ -5,6 +5,8 @@ SiTU hidden exchange and output epilogue. Capacity <= 8 keeps the batch's activa
 SMEM; capacity > 8 (grouped) runs (expert, <= 8 tokens) units whose FC1 stages gather
 8-row slices of the grid-quantized batch."""
 
+import os
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int8, Int16, Int32, Int64, Uint8, Uint32, Uint64
@@ -175,13 +177,29 @@ PLAN_XSF = 64 * 3584
 PLAN_BYTES = PLAN_XSF + 64 * 448
 
 
+# TP8 batches below 8 rows whose experts copy the plan too: they run the same non-grouped
+# capacity-8 engine (capacity = the next power of two), so the copy holds the bytes
+# ``quantize_x`` writes (bitwise). sgl-project/sgl-nvidia-mega#99 measured 5 rows on Rubin
+# (decode round -1.3 % at one request); on GB300 it serves the 5-7 row verifies (Q5 B1).
+# A/B switch (to be removed before merge): SGLANG_NVIDIA_MEGAKERNEL_PLAN_COPY_ROWS lists
+# the TP8 rows below 8 that copy the plan ("" = none, the previous behavior).
+PLAN_COPY_ROWS = {
+    8: tuple(
+        int(b)
+        for b in os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_PLAN_COPY_ROWS", "5,6,7").split(",")
+        if b.strip() and 0 < int(b) < 8
+    )
+}
+
+
 def plan_b8(tp, batch):
     """Whether the TP8 B8 streamed experts copy the plan the routing kernel's copy role writes (as at B>8)
     into their SMEM activation image, instead of every CTA loading the FP32 rows and quantizing them; the
     image holds the same bytes (bitwise; Rubin TP8 serving TPOT -3.42 %). The copy needs the non-grouped
-    capacity-8 engine (``copy_plan_x``, the ExpertsKernel assert). TP16 B8, the GB300 BEST path, keeps the
-    per-CTA quantization it was measured with; the plan copy there has no measurement yet."""
-    return tp == 8 and batch == 8
+    capacity-8 engine (``copy_plan_x``, the ExpertsKernel assert), which also serves 5-7 rows
+    (``PLAN_COPY_ROWS``). TP16 B8, the GB300 BEST path, keeps the per-CTA quantization it was measured
+    with; the plan copy there has no measurement yet."""
+    return tp == 8 and (batch == 8 or batch in PLAN_COPY_ROWS.get(tp, ()))
 
 
 @cute.jit
