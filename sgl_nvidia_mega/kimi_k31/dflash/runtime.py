@@ -614,13 +614,15 @@ class K31DFlashRuntime:
             ):
                 self._aux_project = pull("aux_project")
                 self._aux_store = pull("aux_store")
-        # The plan stream orders the planned work against the round's CUDA streams.
+        # The plan stream orders the planned work against the round's CUDA streams. Its
+        # ~40 small prep kernels run beside the draft graph's: the highest priority
+        # lets them start between the graph's CTAs instead of behind them.
         if (
             self._levers["R4D"]
             and self._plan_parts
             and torch.device(self.device).type == "cuda"
         ):
-            self._plan_stream = torch.cuda.Stream(device=self.device)
+            self._plan_stream = torch.cuda.Stream(device=self.device, priority=-128)
         self._commit_state = (
             self._commit_on_megakernel
             if kda_mk or not self._stock
