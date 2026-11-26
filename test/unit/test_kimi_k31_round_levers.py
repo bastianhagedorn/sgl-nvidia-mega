@@ -93,7 +93,9 @@ class K31DFlashRoundLevers(K31DFlashRuntimeCorrectorDraft):
         """R4-C: the projection right after the verify, SGLang's sampled accept (which
         reads the gathered, adjusted logits), the broadcast and the commit, then the
         store of the committed rows with the corrector's window computed in SGLang's
-        graph."""
+        graph. (R5-B off: v11mk's order.)"""
+        os.environ["SGLANG_NVIDIA_MEGAKERNEL_R5B"] = "0"
+        self.addCleanup(os.environ.pop, "SGLANG_NVIDIA_MEGAKERNEL_R5B", None)
         runtime = self._runtime()
         del self.calls[:]
         batch = self._batch(need_top_p_sampling=True)
@@ -168,11 +170,38 @@ class K31DFlashRoundLevers(K31DFlashRuntimeCorrectorDraft):
         self.assertIsNone(runtime._aux_project)
 
     def test_a_greedy_round_projects_and_stores_too(self):
+        os.environ["SGLANG_NVIDIA_MEGAKERNEL_R5B"] = "0"
+        self.addCleanup(os.environ.pop, "SGLANG_NVIDIA_MEGAKERNEL_R5B", None)
         runtime = self._runtime()
         del self.calls[:]
         self._round(runtime, self._batch(is_all_greedy=True))
         self.assertIn("aux_project", self.calls)
         self.assertEqual(self.calls[-1], "aux_store")
+
+    def test_r5b_stores_right_after_the_accept_beside_the_commit(self):
+        """R5-B (default): the same store, launched right after the accept (it needs
+        only the commit lengths), before the KDA commit and the publish."""
+        runtime = self._runtime()
+        self.assertEqual(runtime._r5b, frozenset({"store", "early"}))
+        for batch in (self._batch(need_top_p_sampling=True), self._batch(is_all_greedy=True)):
+            del self.calls[:]
+            out, _ = self._round(runtime, batch)
+            calls = self.calls
+            self.assertIn("aux_project", calls)
+            self.assertEqual(calls.count("aux_store"), 1)
+            self.assertLess(calls.index("aux_project"), calls.index("aux_store"))
+            self.assertLess(calls.index("aux_store"), calls.index("kda_commit"))
+            self.assertLess(calls.index("kda_commit"), calls.index("publish"))
+            self.assertEqual(calls[-1], "publish")
+            self.assertEqual(out["side_stream_done"], "aux event")
+
+    def test_r5b_store_part_alone_keeps_the_store_after_the_commit(self):
+        os.environ["SGLANG_NVIDIA_MEGAKERNEL_R5B"] = "store"
+        self.addCleanup(os.environ.pop, "SGLANG_NVIDIA_MEGAKERNEL_R5B", None)
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch(need_top_p_sampling=True))
+        self.assertEqual(self.calls[-2:], ["publish", "aux_store"])
 
 
 class _FakeStream:
