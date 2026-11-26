@@ -253,6 +253,14 @@ class VerifySelection:
             exchange if exchange is not None and exchange.usable(rows) else None
         )
         self.exchange_out = None
+        # The MK index score (sm103/dsa/index_score) in place of DeepGEMM's paged MQA logits, or None.
+        self.score = None
+        from ..verify_binding import INDEX_SCORE, INDEX_SCORE_ROWS
+
+        if INDEX_SCORE and rows <= INDEX_SCORE_ROWS:
+            from ..sm103.dsa.index_score import IndexerScore
+
+            self.score = IndexerScore(device)
         if self.exchange is not None:
             # (widened slots, local rows, counts): the merge's outputs, reused by every step
             self.exchange_out = (
@@ -276,6 +284,11 @@ class VerifySelection:
                     scratch, "selection.exchange_counts", rows, (), torch.int32, device
                 ),
             )
+
+    def score_serves(self, step):
+        from ..sm103.dsa.index_score import serves
+
+        return serves(step.batch_requests, step.query_width)
 
     def row_table(self, table, q):
         """Stock top-k's per-row page table: row r reads request r // q."""
@@ -307,18 +320,22 @@ class VerifySelection:
             )
 
         contexts = step.score_contexts if step.dcp_size == 1 else step.local_contexts
-        score_fn = deep_gemm.fp8_paged_mqa_logits
-        scores = score_fn(
-            query.view(step.batch_requests, step.query_width, 32, 128),
-            cache.view(-1, 64, 1, 132),
-            gates.squeeze(-1),
-            contexts,
-            table,
-            step.score_schedule,
-            table.shape[1] * 64,
-            clean_logits=False,
-        )
-        scores = _restore_row_stride(scores)
+        if self.score is not None and self.score_serves(step):
+            # PDL behind the index query on this stream: same logits as DeepGEMM's up to FP32 summation order.
+            scores = self.score.run(query, gates, cache, table, contexts)
+        else:
+            score_fn = deep_gemm.fp8_paged_mqa_logits
+            scores = score_fn(
+                query.view(step.batch_requests, step.query_width, 32, 128),
+                cache.view(-1, 64, 1, 132),
+                gates.squeeze(-1),
+                contexts,
+                table,
+                step.score_schedule,
+                table.shape[1] * 64,
+                clean_logits=False,
+            )
+            scores = _restore_row_stride(scores)
         if step.dcp_size > 1:
             if self.exchange is not None:
                 # No group collective: nothing to order against the query gather. A request's
@@ -902,6 +919,7 @@ class BuiltSparseVerify(BuiltK31Verify):
         self.sparse_cores = {}
         self._fused_logged = set()
         self._dcp_logged = set()
+        self._score_logged = set()
         self.split = None  # rows -> (LocalIndexer, SplitMerge), shared by the layers
         self.split_device = None
         # DCP: the selection's push/merge buffer, shared by the layers (a collective)
@@ -1096,6 +1114,18 @@ class BuiltSparseVerify(BuiltK31Verify):
                 *key,
             )
             self._fused_logged.add(key)
+        score = view.sparse and any(
+            c.active.selection.score is not None
+            and c.active.selection.score_serves(view)
+            for c in self.sparse_cores.values()
+        )
+        if score and key not in self._score_logged:  # engagement tag for A/B runs
+            logger.info(
+                "NVIDIA megakernel: sparse verify index score IndexerScore (PDL behind the index query, "
+                "settled index-K pages staged before its wait) Breq=%d Q=%d",
+                *key,
+            )
+            self._score_logged.add(key)
         if view.sparse and view.dcp_size > 1 and key not in self._dcp_logged:
             exchange = any(
                 c.active.selection.exchange is not None

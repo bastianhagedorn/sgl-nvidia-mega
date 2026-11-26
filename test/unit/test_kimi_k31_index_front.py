@@ -152,7 +152,7 @@ class WidthProjection(unittest.TestCase):
         self.assertEqual(projection.kernels, {5: 0, 40: 0})
 
     def test_row_cap_default(self):
-        self.assertEqual(verify_binding.FRONT_MAX_ROWS, 16)
+        self.assertEqual(verify_binding.FRONT_MAX_ROWS, 64)
 
 
 @unittest.skipIf(projection is None, f"projection unavailable: {PROJ_SKIP}")
