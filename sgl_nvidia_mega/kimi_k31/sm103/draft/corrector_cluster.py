@@ -25,6 +25,7 @@ values differ from SGLang's by about one BF16 rounding; ``exp`` is the accurate
 ``expf``. The draw reads SGLang's Exp(1) noise ([SLOTS, bs, POOL], staged per slot).
 """
 
+import os
 from functools import cache, partial
 
 import cutlass
@@ -604,10 +605,486 @@ class ClusterRolloutKernel:
                     times[1 + slot * (7 * L + 4) + 7 * L + 3] = _globaltimer()
 
 
+class ClusterRolloutKernelR4F(ClusterRolloutKernel):
+    """The same rollout (lane maps, arithmetic, exchanges; outputs bitwise identical to
+    ``ClusterRolloutKernel``) with less latency between its phases:
+
+    * the layer loop is rolled: a slot's body is half the code, so it stays in the SM's
+      instruction cache (the unrolled kernel misses it on every slot, and on the first slot
+      fetches it from HBM: the verify between two rounds evicts it from L2);
+    * at entry each CTA stages each layer's context keys (rotated) and values in shared
+      memory: no slot changes them, so no context phase reads global memory;
+    * each cluster barrier is split: a CTA arrives, issues the next phase's weight loads
+      (they read no exchanged value), then waits;
+    * no cluster barrier closes a slot: after the draw's (greedy: the pool's) exchange a CTA
+      writes only its own shared memory until the next slot's first exchange, and every
+      exchanged buffer is next written behind at least one later barrier.
+    """
+
+    @staticmethod
+    def bar(load=None):
+        """A cluster barrier; ``load`` (the next phase's weight loads) issues between the
+        arrive and the wait."""
+        cute.arch.cluster_arrive()
+        out = None if load is None else load()
+        cute.arch.cluster_wait()
+        return out
+
+    @cute.jit
+    def load_cols(self, w2, ns, sub, K: cutlass.Constexpr[int], LPC: cutlass.Constexpr[int]):
+        """``dot_multi``'s weight loads (the same addresses, in the same order)."""
+        CH = K // (8 * LPC)
+        return [[load_bf16x8(at(w2, n, sub * 8 + m * 8 * LPC), mutable=True) for m in range(CH)] for n in ns]
+
+    @cute.jit
+    def dots(self, wv, sub, src, K: cutlass.Constexpr[int], LPC: cutlass.Constexpr[int], rows: cutlass.Constexpr[int]):
+        """``dot_multi``'s products and sums on preloaded weights (the same order)."""
+        CH = K // (8 * LPC)
+        outs = []
+        for ci in cutlass.range_constexpr(len(wv)):
+            a0 = Float32(0.0)
+            a1 = Float32(0.0)
+            for m in cutlass.range_constexpr(CH):
+                k = sub * 8 + m * 8 * LPC
+                for half in cutlass.range_constexpr(2):
+                    x4 = smem_f32x4(at(src, 0, k + half * 4))
+                    for i in cutlass.range_constexpr(4):
+                        a0 = a0 + wv[ci][m][half * 4 + i] * x4[i]
+                    if cutlass.const_expr(rows == 2):
+                        y4 = smem_f32x4(at(src, 1, k + half * 4))
+                        for i in cutlass.range_constexpr(4):
+                            a1 = a1 + wv[ci][m][half * 4 + i] * y4[i]
+            for sh in cutlass.range_constexpr(LPC.bit_length() - 1):
+                a0 = a0 + cute.arch.shuffle_sync_bfly(a0, 1 << sh)
+                if cutlass.const_expr(rows == 2):
+                    a1 = a1 + cute.arch.shuffle_sync_bfly(a1, 1 << sh)
+            outs.append((a0, a1))
+        return outs
+
+    @cute.jit
+    def project_pre(self, wv, src, dst, c, lane, warp, residual: cutlass.Constexpr[bool]):
+        """``project`` on preloaded weights."""
+        sub, col = lane % 8, lane // 8
+        n = c * 32 + warp * 4 + col
+        y0, y1 = self.dots(wv, sub, src, self.W, 8, 2)[0]
+        if cutlass.const_expr(residual):
+            y0 = y0 + dst[0, n]
+            y1 = y1 + dst[1, n]
+        first = c * 32 + warp * 4
+        spread4(at(dst, 0, first), at(dst, 1, first), bf(y0), bf(y1), lane, 2)
+
+    @cute.kernel
+    def kernel(self, args):
+        (anchors, hq, hp, ctx, valid, base, cand, noise, temps, greedy, out, qout,
+         qkv, wo, cq, co, gu, dn, sn, cn, mn, on, st, tokens, candw, cos, sin, eps, times) = args
+        W, H, HD, L, S, E, POOL = self.W, self.H, self.HD, self.L, self.S, self.E, self.POOL
+        c, r, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        lane, warp = tid % 32, tid // 32
+        if cutlass.const_expr(self.profile):
+            if (c == 0) & (r == 0) & (tid == 0):
+                times[1023] = _globaltimer()
+        smem = cutlass.utils.SmemAllocator()
+        x = alloc(smem, Float32, (2, W))
+        xn = alloc(smem, Float32, (2, W))
+        q = alloc(smem, Float32, (2, W))
+        att = alloc(smem, Float32, (2, W))
+        hm = alloc(smem, Float32, (2, 4 * W))
+        hist = alloc(smem, Float32, (L, S, H, 2 * HD))
+        part = alloc(smem, Float32, (CTAS, 2, HD + 4))
+        sc2 = alloc(smem, Float32, (2, 128))
+        vred = alloc(smem, Float32, (WARPS, 2, HD))
+        vsm = alloc(smem, cutlass.Uint32, (L, 128, HD // 2))
+        krot = alloc(smem, Float32, (L, HD, 128))  # [layer, dim (lo 0..31, hi 32..63), row]
+        kval = alloc(smem, Int32, (128,))
+        corr = alloc(smem, Float32, (1, E))
+        sc = alloc(smem, Float32, (POOL // CTAS,))
+        stats = alloc(smem, Float32, (CTAS, 4))
+        draw = alloc(smem, Float32, (CTAS, 2))
+        red = alloc(smem, Float32, (32,))
+        tok = alloc(smem, Int64, (1,))
+        hh, half = c // 2, c % 2
+        per = POOL // CTAS
+        sub4, col8 = lane % 4, lane // 4
+        # the pool's candidates (the block's: the same every slot)
+        ids = [cand[r, c * per + warp * (per // WARPS) + it * 8 + col8] for it in range(per // WARPS // 8)]
+
+        # ---- each layer's context keys, rotated, and values (no slot changes them)
+        for j in cutlass.range_constexpr(L):
+            if warp < 4:
+                w = half * 128 + warp * 32 + lane
+                kv = cute.make_rmem_tensor(HD, Float32)
+                for m in cutlass.range_constexpr(HD // 8):
+                    kk = load_bf16x8(at(ctx, r, w, j, hh * HD + m * 8), mutable=True)
+                    for i in cutlass.range_constexpr(8):
+                        kv[m * 8 + i] = kk[i]
+                cs = cute.make_rmem_tensor(HD // 2, Float32)
+                sn_ = cute.make_rmem_tensor(HD // 2, Float32)
+                for m in cutlass.range_constexpr(HD // 8):
+                    a4 = load_f32x4(at(cos, w, m * 4), mutable=True)
+                    b4 = load_f32x4(at(sin, w, m * 4), mutable=True)
+                    for i in cutlass.range_constexpr(4):
+                        cs[m * 4 + i] = a4[i]
+                        sn_[m * 4 + i] = b4[i]
+                for d in cutlass.range_constexpr(HD // 2):
+                    krot[j, d, warp * 32 + lane] = kv[d] * cs[d] - kv[d + HD // 2] * sn_[d]
+                    krot[j, d + HD // 2, warp * 32 + lane] = kv[d + HD // 2] * cs[d] + kv[d] * sn_[d]
+                if cutlass.const_expr(j == 0):
+                    kval[warp * 32 + lane] = Int32(valid[r, w])
+            else:
+                vr = (warp - 4) * 32 + lane
+                for m in cutlass.range_constexpr(HD // 8):
+                    words4 = load_vector(at(ctx, r, half * 128 + vr, j, W + hh * HD + m * 8))
+                    store_words(at(vsm, j, vr, m * 4), words4, shared=True)
+
+        # ---- slot 0's streams
+        if tid == 0:
+            tok[0] = anchors[r]
+        cute.arch.sync_threads()
+        row = tokens[tok[0], tid].to(Float32)
+        x[0, tid] = row
+        x[1, tid] = bf(row + hq[r, 0, tid].to(Float32))
+        cute.arch.sync_threads()
+        cluster_sync()
+        if cutlass.const_expr(self.profile):
+            if (c == 0) & (r == 0) & (tid == 0):
+                times[0] = _globaltimer()
+
+        sub, col = lane % 8, lane // 8
+        n_proj = c * 32 + warp * 4 + col
+        ns_qkv = [c * 96 + warp * 12 + it * 4 + col for it in range(3)]
+        for slot in cutlass.range(S, unroll=1):
+            for j in cutlass.range(L, unroll=1):
+                wq_v = self.load_cols(qkv[j, slot, None, None], ns_qkv, sub, W, 8)
+                # ---- QKV (weights: wq_v)
+                self.norm2(x, xn, sn[j, None], eps, red, tid, lane, warp)
+                res = [(ns_qkv[it],) + tuple(d) for it, d in enumerate(self.dots(wq_v, sub, xn, W, 8, 2))]
+                for it in cutlass.range_constexpr(3):
+                    n, d0, d1 = res[it]
+                    first = c * 96 + warp * 12 + it * 4
+                    if first < W:
+                        spread4(at(q, 0, first), at(q, 1, first), bf(d0), bf(d1), lane, 2)
+                    else:
+                        e = first - W
+                        hp_ = at(hist, j, slot, e // (2 * HD), e % (2 * HD))
+                        spread4(hp_, hp_, bf(d0), bf(d0), lane, 1)
+                wo_v = self.bar(lambda: self.load_cols(wo[j, None, None], [n_proj], sub, W, 8))
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + j * 7 + 0] = _globaltimer()
+                # ---- history attention, o-proj + residual (weights: wo_v)
+                h, s = warp // 2, warp % 2
+                q0, q1 = q[s, h * HD + 2 * lane], q[s, h * HD + 2 * lane + 1]
+                top = Float32(NEG)
+                tot = Float32(0.0)
+                a0 = Float32(0.0)
+                a1 = Float32(0.0)
+                for t in cutlass.range(slot + 1, unroll=1):
+                    score = warp_sum(q0 * hist[j, t, h, 2 * lane] + q1 * hist[j, t, h, 2 * lane + 1])
+                    new_top = cute.arch.fmax(top, score)
+                    carry = cute.math.exp(top - new_top)
+                    w_t = cute.math.exp(score - new_top)
+                    a0 = a0 * carry + w_t * hist[j, t, h, HD + 2 * lane]
+                    a1 = a1 * carry + w_t * hist[j, t, h, HD + 2 * lane + 1]
+                    tot = tot * carry + w_t
+                    top = new_top
+                att[s, h * HD + 2 * lane] = bf(a0 / tot)
+                att[s, h * HD + 2 * lane + 1] = bf(a1 / tot)
+                cute.arch.sync_threads()
+                self.project_pre(wo_v, att, x, c, lane, warp, True)
+                cq_v = self.bar(lambda: self.load_cols(cq[j, slot, None, None], [n_proj], sub, W, 8))
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + j * 7 + 1] = _globaltimer()
+                # ---- cross query (weights: cq_v)
+                self.norm2(x, xn, cn[j, None], eps, red, tid, lane, warp)
+                self.project_pre(cq_v, xn, q, c, lane, warp, False)
+                co_v = self.bar(lambda: self.load_cols(co[j, None, None], [n_proj], sub, W, 8))
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + j * 7 + 2] = _globaltimer()
+                # ---- context attention: CTA c = (head c // 2, window half c % 2), on the
+                #      staged keys and values
+                if warp < 4:
+                    wl = warp * 32 + lane
+                    s0 = Float32(0.0)
+                    s1 = Float32(0.0)
+                    for d in cutlass.range_constexpr(HD // 2):
+                        lo = krot[j, d, wl]
+                        hi = krot[j, d + HD // 2, wl]
+                        s0 = s0 + q[0, hh * HD + d] * lo + q[0, hh * HD + d + HD // 2] * hi
+                        s1 = s1 + q[1, hh * HD + d] * lo + q[1, hh * HD + d + HD // 2] * hi
+                    if kval[wl] == 0:
+                        s0 = Float32(NEG)
+                        s1 = Float32(NEG)
+                    sc2[0, wl] = s0
+                    sc2[1, wl] = s1
+                cute.arch.sync_threads()
+                if warp < 2:
+                    mloc = Float32(NEG)
+                    for i in cutlass.range_constexpr(4):
+                        mloc = cute.arch.fmax(mloc, sc2[warp, i * 32 + lane])
+                    for sh in cutlass.range_constexpr(5):
+                        mloc = cute.arch.fmax(mloc, cute.arch.shuffle_sync_bfly(mloc, 1 << sh))
+                    z = Float32(0.0)
+                    for i in cutlass.range_constexpr(4):
+                        sv = sc2[warp, i * 32 + lane]
+                        pw = Float32(0.0)
+                        if sv > Float32(NEG * 0.5):
+                            pw = cute.math.exp(sv - mloc)
+                        sc2[warp, i * 32 + lane] = pw
+                        z = z + pw
+                    z = warp_sum(z)
+                    if lane == 0:
+                        red[2 * warp] = mloc
+                        red[2 * warp + 1] = z
+                cute.arch.sync_threads()
+                v00 = Float32(0.0)
+                v01 = Float32(0.0)
+                v10 = Float32(0.0)
+                v11 = Float32(0.0)
+                for i in cutlass.range_constexpr(16):
+                    lo_, hi_ = unpack_bf16(vsm[j, warp * 16 + i, lane])
+                    p0 = sc2[0, warp * 16 + i]
+                    p1 = sc2[1, warp * 16 + i]
+                    v00 = v00 + p0 * lo_
+                    v01 = v01 + p0 * hi_
+                    v10 = v10 + p1 * lo_
+                    v11 = v11 + p1 * hi_
+                vred[warp, 0, 2 * lane] = v00
+                vred[warp, 0, 2 * lane + 1] = v01
+                vred[warp, 1, 2 * lane] = v10
+                vred[warp, 1, 2 * lane + 1] = v11
+                cute.arch.sync_threads()
+                if tid < 2 * HD:
+                    ss, dd = tid // HD, tid % HD
+                    acc = Float32(0.0)
+                    for w in cutlass.range_constexpr(WARPS):
+                        acc = acc + vred[w, ss, dd]
+                    nb = [cute.arch.shuffle_sync(acc, (lane // 4) * 4 + i) for i in range(4)]
+                    if dd % 4 == 0:
+                        for p in cutlass.range_constexpr(CTAS):
+                            st_peer4(at(part, c, ss, dd), nb[0], nb[1], nb[2], nb[3], p)
+                elif tid < 2 * HD + 2 * CTAS:
+                    k2 = tid - 2 * HD
+                    st_peer(at(part, c, k2 // CTAS, HD), red[2 * (k2 // CTAS)], k2 % CTAS)
+                    st_peer(at(part, c, k2 // CTAS, HD + 1), red[2 * (k2 // CTAS) + 1], k2 % CTAS)
+                ug_rows = [[(col8 % 2) * (4 * W) + c * 128 + warp * 16 + (2 * b2 + it) * 4 + col8 // 2 for it in range(2)] for b2 in range(2)]
+                self.bar()
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + j * 7 + 3] = _globaltimer()
+                # ---- combine the halves, cross o-proj + residual (weights: co_v)
+                for i in cutlass.range_constexpr(2):
+                    e = tid + i * THREADS
+                    se, colw = e // W, e % W
+                    he, de = colw // HD, colw % HD
+                    ma, mb = part[2 * he, se, HD], part[2 * he + 1, se, HD]
+                    mm = cute.arch.fmax(ma, mb)
+                    fa, fb = cute.math.exp(ma - mm), cute.math.exp(mb - mm)
+                    den = part[2 * he, se, HD + 1] * fa + part[2 * he + 1, se, HD + 1] * fb
+                    num = part[2 * he, se, de] * fa + part[2 * he + 1, se, de] * fb
+                    v = Float32(0.0)
+                    if den > Float32(0.0):
+                        v = num / den
+                    att[se, colw] = bf(v)
+                cute.arch.sync_threads()
+                self.project_pre(co_v, att, x, c, lane, warp, True)
+                gu_v0 = self.bar(lambda: self.load_cols(gu[j, None, None], ug_rows[0], sub4, W, 4))
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + j * 7 + 4] = _globaltimer()
+                # ---- gate|up and SiLU(gate) * up (weights: gu_v0, then the second batch)
+                self.norm2(x, xn, mn[j, None], eps, red, tid, lane, warp)
+                for b2 in cutlass.range_constexpr(2):
+                    if cutlass.const_expr(b2 == 0):
+                        wv = gu_v0
+                    else:
+                        wv = self.load_cols(gu[j, None, None], ug_rows[1], sub4, W, 4)
+                    for it, (g0, g1) in enumerate(self.dots(wv, sub4, xn, W, 4, 2)):
+                        g0, g1 = bf(g0), bf(g1)
+                        o0 = cute.arch.shuffle_sync_bfly(g0, 4)
+                        o1 = cute.arch.shuffle_sync_bfly(g1, 4)
+                        first = c * 128 + warp * 16 + (2 * b2 + it) * 4
+                        spread4(at(hm, 0, first), at(hm, 1, first), bf(silu(g0) * o0), bf(silu(g1) * o1), lane, 2)
+                dn_v = self.bar(lambda: self.load_cols(dn[j, None, None], [n_proj], sub, 4 * W, 8))
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + j * 7 + 5] = _globaltimer()
+                # ---- down + residual (weights: dn_v)
+                y0, y1 = self.dots(dn_v, sub, hm, 4 * W, 8, 2)[0]
+                first = c * 32 + warp * 4
+                spread4(at(x, 0, first), at(x, 1, first), bf(y0 + x[0, n_proj]), bf(y1 + x[1, n_proj]), lane, 2)
+                self.bar()
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + j * 7 + 6] = _globaltimer()
+            # ---- output head: correction = SiLU(hidden part + rmsnorm(draft stream) @ state_t), FP32
+            v1 = x[1, tid]
+            q1s = warp_sum(v1 * v1)
+            if lane == 0:
+                red[warp] = q1s
+            cute.arch.sync_threads()
+            t1 = Float32(0.0)
+            for w in cutlass.range_constexpr(WARPS):
+                t1 = t1 + red[w]
+            xn[0, tid] = (v1 * cute.math.rsqrt(t1 / Float32(W) + eps)) * Float32(on[tid])
+            cute.arch.sync_threads()
+            st_v = self.load_cols(st, [n_proj], sub, W, 8)
+            y, _ = self.dots(st_v, sub, xn, W, 8, 1)[0]
+            y = y + hp[r, slot, n_proj]
+            cp = at(corr, 0, c * 32 + warp * 4)
+            spread4(cp, cp, silu(y), silu(y), lane, 1)
+            steps = per // WARPS // 8
+            bases = [base[r, slot, c * per + warp * (per // WARPS) + it * 8 + col8] for it in range(steps)]
+            pool_v0 = self.bar(lambda: self.load_cols(candw, [ids[0], ids[1]], sub4, E, 4))
+            if cutlass.const_expr(self.profile):
+                if (c == 0) & (r == 0) & (tid == 0):
+                    times[1 + slot * (7 * L + 4) + 7 * L] = _globaltimer()
+            # ---- the pool's scores: 256 candidates per CTA; a warp 32 in 4 steps of 8, 4 lanes each
+            for b2 in cutlass.range_constexpr(steps // 2):
+                if cutlass.const_expr(b2 == 0):
+                    outs = self.dots(pool_v0, sub4, corr, E, 4, 1)
+                else:
+                    outs = self.dot_multi(candw, [ids[2 * b2], ids[2 * b2 + 1]], sub4, corr, E, 4, 1)
+                for it in cutlass.range_constexpr(2):
+                    local = warp * (per // WARPS) + (2 * b2 + it) * 8 + col8
+                    if sub4 == 0:
+                        sc[local] = bases[2 * b2 + it].to(Float32) + outs[it][0]
+            cute.arch.sync_threads()
+            if warp == 0:
+                bv = Float32(NEG)
+                bi = Int32(0)
+                for i in cutlass.range_constexpr(per // 32):
+                    v = sc[i * 32 + lane]
+                    if v > bv:
+                        bv = v
+                        bi = Int32(i * 32 + lane)
+                for sh in cutlass.range_constexpr(5):
+                    ov = cute.arch.shuffle_sync_bfly(bv, 1 << sh)
+                    oi = cute.arch.shuffle_sync_bfly(bi, 1 << sh)
+                    if (ov > bv) | ((ov == bv) & (oi < bi)):
+                        bv = ov
+                        bi = oi
+                mx = Float32(NEG)
+                zz = Float32(0.0)
+                if cutlass.const_expr(self.sampled):
+                    tinv = temps[r]
+                    for i in cutlass.range_constexpr(per // 32):
+                        mx = cute.arch.fmax(mx, sc[i * 32 + lane] / tinv)
+                    for sh in cutlass.range_constexpr(5):
+                        mx = cute.arch.fmax(mx, cute.arch.shuffle_sync_bfly(mx, 1 << sh))
+                    for i in cutlass.range_constexpr(per // 32):
+                        zz = zz + cute.math.exp(sc[i * 32 + lane] / tinv - mx)
+                    zz = warp_sum(zz)
+                if lane < CTAS:
+                    st_peer(at(stats, c, 0), bv, lane)
+                    st_peer(at(stats, c, 1), Float32(c * per + bi), lane)
+                    st_peer(at(stats, c, 2), mx, lane)
+                    st_peer(at(stats, c, 3), zz, lane)
+            cluster_sync()
+            if cutlass.const_expr(self.profile):
+                if (c == 0) & (r == 0) & (tid == 0):
+                    times[1 + slot * (7 * L + 4) + 7 * L + 1] = _globaltimer()
+            gbv = stats[0, 0]
+            gbi = stats[0, 1]
+            for p in cutlass.range_constexpr(1, CTAS):
+                if (stats[p, 0] > gbv) | ((stats[p, 0] == gbv) & (stats[p, 1] < gbi)):
+                    gbv = stats[p, 0]
+                    gbi = stats[p, 1]
+            choice = Int32(gbi)
+            if cutlass.const_expr(self.sampled):
+                gm = stats[0, 2]
+                for p in cutlass.range_constexpr(1, CTAS):
+                    gm = cute.arch.fmax(gm, stats[p, 2])
+                gz = Float32(0.0)
+                for p in cutlass.range_constexpr(CTAS):
+                    gz = gz + stats[p, 3] * cute.math.exp(stats[p, 2] - gm)
+                is_greedy = greedy[r] != 0
+                tinv = temps[r]
+                dv = Float32(-1.0)
+                di = Int32(0)
+                for i in cutlass.range_constexpr(per // THREADS if per >= THREADS else 1):
+                    local = tid + i * THREADS
+                    if local < per:
+                        pidx = c * per + local
+                        qq = cute.math.exp(sc[local] / tinv - gm) / gz
+                        if is_greedy:
+                            qv = Float32(0.0)
+                            if pidx == choice:
+                                qv = Float32(1.0)
+                            qout[r, slot, pidx] = qv
+                        else:
+                            qout[r, slot, pidx] = qq
+                        nz = cute.arch.fmax(noise[slot, r, pidx], Float32(TINY))
+                        v = qq / nz
+                        if v > dv:
+                            dv = v
+                            di = Int32(pidx)
+                for sh in cutlass.range_constexpr(5):
+                    ov = cute.arch.shuffle_sync_bfly(dv, 1 << sh)
+                    oi = cute.arch.shuffle_sync_bfly(di, 1 << sh)
+                    if (ov > dv) | ((ov == dv) & (oi < di)):
+                        dv = ov
+                        di = oi
+                if lane == 0:
+                    red[2 * warp] = dv
+                    red[2 * warp + 1] = Float32(di)
+                cute.arch.sync_threads()
+                if warp == 0:
+                    bestv = Float32(-1.0)
+                    besti = Float32(0.0)
+                    if lane < WARPS:
+                        bestv = red[2 * lane]
+                        besti = red[2 * lane + 1]
+                    for sh in cutlass.range_constexpr(5):
+                        wv_ = cute.arch.shuffle_sync_bfly(bestv, 1 << sh)
+                        wi_ = cute.arch.shuffle_sync_bfly(besti, 1 << sh)
+                        if (wv_ > bestv) | ((wv_ == bestv) & (wi_ < besti)):
+                            bestv = wv_
+                            besti = wi_
+                    if lane < CTAS:
+                        st_peer(at(draw, c, 0), bestv, lane)
+                        st_peer(at(draw, c, 1), besti, lane)
+                cluster_sync()
+                if cutlass.const_expr(self.profile):
+                    if (c == 0) & (r == 0) & (tid == 0):
+                        times[1 + slot * (7 * L + 4) + 7 * L + 2] = _globaltimer()
+                dv = draw[0, 0]
+                dvi = draw[0, 1]
+                for p in cutlass.range_constexpr(1, CTAS):
+                    if (draw[p, 0] > dv) | ((draw[p, 0] == dv) & (draw[p, 1] < dvi)):
+                        dv = draw[p, 0]
+                        dvi = draw[p, 1]
+                if greedy[r] == 0:
+                    choice = Int32(dvi)
+            if tid == 0:
+                tok[0] = cand[r, choice]
+            cute.arch.sync_threads()
+            if (c == 0) & (tid == 0):
+                out[r * S + slot] = tok[0]
+            # the next slot's streams (this CTA's own copy; see the class docstring)
+            if slot + 1 < S:
+                row = tokens[tok[0], tid].to(Float32)
+                x[0, tid] = row
+                x[1, tid] = bf(row + hq[r, slot + 1, tid].to(Float32))
+            cute.arch.sync_threads()
+            if cutlass.const_expr(self.profile):
+                if (c == 0) & (r == 0) & (tid == 0):
+                    times[1 + slot * (7 * L + 4) + 7 * L + 3] = _globaltimer()
+
+
+def r4f_enabled() -> bool:
+    """A/B switch while R4-F is measured (removed before merge): "0" builds the v5mk
+    ``ClusterRolloutKernel``; anything else (default) the latency-hidden one."""
+    return os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_R4F", "1") != "0"
+
+
 @cache
-def compile_rollout(width, heads, layers, slots, emb, window, pool, sampled, vocab, profile=False):
-    k = ClusterRolloutKernel(width=width, heads=heads, layers=layers, slots=slots, emb=emb,
-                             window=window, pool=pool, sampled=sampled, profile=profile)
+def compile_rollout(width, heads, layers, slots, emb, window, pool, sampled, vocab, profile=False, hidden=False):
+    kind = ClusterRolloutKernelR4F if hidden else ClusterRolloutKernel
+    k = kind(width=width, heads=heads, layers=layers, slots=slots, emb=emb,
+             window=window, pool=pool, sampled=sampled, profile=profile)
     W, L, S = width, layers, slots
     f32, i64, u8 = torch.float32, torch.int64, torch.uint8
     per_round = (
@@ -678,9 +1155,13 @@ class ClusterRollout:
         self.candw = embed_proj[2].weight
         self.cos, self.sin = plan.context_cos.contiguous(), plan.context_sin.contiguous()
         self.eps = cutlass.Float32(float(corrector.output_norm.eps))
+        # R4-F: the latency-hidden kernel (bitwise the same outputs), unless switched off.
+        self.hidden = r4f_enabled()
+        self.variant = "r4f" if self.hidden else "v5mk"
         self.code = compile_rollout(
             w, w // corrector.head_dim, len(blocks), self.slots, int(embed_proj[0].weight.shape[0]),
             int(corrector.context_window), self.pool, self.sampled, int(token_inputs.shape[0]),
+            hidden=self.hidden,
         )
         self.weights = tuple(to_cute(t) for t in (
             self.qkv, self.wo, self.cq, self.co, self.gu, self.dn, self.sn, self.cn, self.mn,
@@ -697,7 +1178,7 @@ class ClusterRollout:
 
     def profiled(self):
         """Development: recompile with CTA (0, 0)'s per-phase timestamps in ``times``."""
-        self.code = compile_rollout(*self._shape, profile=True)
+        self.code = compile_rollout(*self._shape, profile=True, hidden=self.hidden)
 
     def run(self, *, anchors, hidden_query, hidden_part, context, valid, base,
             candidate_ids, noise, temperatures, greedy, out, q_out) -> None:
