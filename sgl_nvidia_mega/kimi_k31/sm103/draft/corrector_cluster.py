@@ -618,8 +618,17 @@ class ClusterRolloutKernelR4F(ClusterRolloutKernel):
       (they read no exchanged value), then waits;
     * no cluster barrier closes a slot: after the draw's (greedy: the pool's) exchange a CTA
       writes only its own shared memory until the next slot's first exchange, and every
-      exchanged buffer is next written behind at least one later barrier.
+      exchanged buffer is next written behind at least one later barrier;
+    * ``local_query`` (default): no cluster barrier closes the cross query either. The
+      context attention of CTA c reads only head c // 2's 64 query columns, so each CTA
+      computes those itself (two 32-column groups, the same lanes, products and butterfly
+      per column as the exchanging CTA, hence the same bits) into its own copy, and needs
+      only a CTA barrier. Its other query columns keep the self-attention query, which
+      nothing reads before the next layer's QKV exchange rewrites them (behind the context,
+      combine, gate|up and down barriers). One cluster barrier fewer per layer and slot.
     """
+
+    local_query = True
 
     @staticmethod
     def bar(load=None):
@@ -753,6 +762,8 @@ class ClusterRolloutKernelR4F(ClusterRolloutKernel):
         sub, col = lane % 8, lane // 8
         n_proj = c * 32 + warp * 4 + col
         ns_qkv = [c * 96 + warp * 12 + it * 4 + col for it in range(3)]
+        # local_query: this CTA's head's query columns (the 32-column groups 2 hh, 2 hh + 1)
+        ns_head = [(2 * hh + g) * 32 + warp * 4 + col for g in range(2)]
         for slot in cutlass.range(S, unroll=1):
             for j in cutlass.range(L, unroll=1):
                 wq_v = self.load_cols(qkv[j, slot, None, None], ns_qkv, sub, W, 8)
@@ -792,14 +803,26 @@ class ClusterRolloutKernelR4F(ClusterRolloutKernel):
                 att[s, h * HD + 2 * lane + 1] = bf(a1 / tot)
                 cute.arch.sync_threads()
                 self.project_pre(wo_v, att, x, c, lane, warp, True)
-                cq_v = self.bar(lambda: self.load_cols(cq[j, slot, None, None], [n_proj], sub, W, 8))
+                if cutlass.const_expr(self.local_query):
+                    cq_v = self.bar(lambda: self.load_cols(cq[j, slot, None, None], ns_head, sub, W, 8))
+                else:
+                    cq_v = self.bar(lambda: self.load_cols(cq[j, slot, None, None], [n_proj], sub, W, 8))
                 if cutlass.const_expr(self.profile):
                     if (c == 0) & (r == 0) & (tid == 0):
                         times[1 + slot * (7 * L + 4) + j * 7 + 1] = _globaltimer()
                 # ---- cross query (weights: cq_v)
                 self.norm2(x, xn, cn[j, None], eps, red, tid, lane, warp)
-                self.project_pre(cq_v, xn, q, c, lane, warp, False)
-                co_v = self.bar(lambda: self.load_cols(co[j, None, None], [n_proj], sub, W, 8))
+                if cutlass.const_expr(self.local_query):
+                    # this head's 64 columns into this CTA's copy only (see the docstring)
+                    for g, (y0, y1) in enumerate(self.dots(cq_v, sub, xn, W, 8, 2)):
+                        if sub == 0:
+                            q[0, ns_head[g]] = bf(y0)
+                            q[1, ns_head[g]] = bf(y1)
+                    co_v = self.load_cols(co[j, None, None], [n_proj], sub, W, 8)
+                    cute.arch.sync_threads()
+                else:
+                    self.project_pre(cq_v, xn, q, c, lane, warp, False)
+                    co_v = self.bar(lambda: self.load_cols(co[j, None, None], [n_proj], sub, W, 8))
                 if cutlass.const_expr(self.profile):
                     if (c == 0) & (r == 0) & (tid == 0):
                         times[1 + slot * (7 * L + 4) + j * 7 + 2] = _globaltimer()
@@ -1080,11 +1103,20 @@ def r4f_enabled() -> bool:
     return os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_R4F", "1") != "0"
 
 
+def local_query_enabled() -> bool:
+    """A/B switch (removed before merge): "0" keeps R4-F's cross-query exchange and its
+    cluster barrier (``ClusterRolloutKernelR4F.local_query``)."""
+    return os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_ROLLOUT_LOCAL_QUERY", "1") != "0"
+
+
 @cache
-def compile_rollout(width, heads, layers, slots, emb, window, pool, sampled, vocab, profile=False, hidden=False):
+def compile_rollout(width, heads, layers, slots, emb, window, pool, sampled, vocab, profile=False, hidden=False,
+                    local_query=True):
     kind = ClusterRolloutKernelR4F if hidden else ClusterRolloutKernel
     k = kind(width=width, heads=heads, layers=layers, slots=slots, emb=emb,
              window=window, pool=pool, sampled=sampled, profile=profile)
+    if hidden:
+        k.local_query = bool(local_query)
     W, L, S = width, layers, slots
     f32, i64, u8 = torch.float32, torch.int64, torch.uint8
     per_round = (
@@ -1157,11 +1189,12 @@ class ClusterRollout:
         self.eps = cutlass.Float32(float(corrector.output_norm.eps))
         # R4-F: the latency-hidden kernel (bitwise the same outputs), unless switched off.
         self.hidden = r4f_enabled()
-        self.variant = "r4f" if self.hidden else "v5mk"
+        self.local_query = self.hidden and local_query_enabled()
+        self.variant = ("r4f+lq" if self.local_query else "r4f") if self.hidden else "v5mk"
         self.code = compile_rollout(
             w, w // corrector.head_dim, len(blocks), self.slots, int(embed_proj[0].weight.shape[0]),
             int(corrector.context_window), self.pool, self.sampled, int(token_inputs.shape[0]),
-            hidden=self.hidden,
+            hidden=self.hidden, local_query=self.local_query,
         )
         self.weights = tuple(to_cute(t) for t in (
             self.qkv, self.wo, self.cq, self.co, self.gu, self.dn, self.sn, self.cn, self.mn,
@@ -1178,7 +1211,9 @@ class ClusterRollout:
 
     def profiled(self):
         """Development: recompile with CTA (0, 0)'s per-phase timestamps in ``times``."""
-        self.code = compile_rollout(*self._shape, profile=True, hidden=self.hidden)
+        self.code = compile_rollout(
+            *self._shape, profile=True, hidden=self.hidden, local_query=self.local_query
+        )
 
     def run(self, *, anchors, hidden_query, hidden_part, context, valid, base,
             candidate_ids, noise, temperatures, greedy, out, q_out) -> None:

@@ -450,12 +450,26 @@ class CorrectorRolloutKernelChoice(unittest.TestCase):
         for name in ("W", "H", "HD", "L", "S", "E", "WIN", "POOL", "sampled"):
             self.assertEqual(getattr(new, name), getattr(old, name), name)
 
+    def test_the_local_cross_query_is_the_default(self):
+        with patch.dict(os.environ):
+            os.environ.pop("SGLANG_NVIDIA_MEGAKERNEL_ROLLOUT_LOCAL_QUERY", None)
+            self.assertTrue(self.cc.local_query_enabled())
+            os.environ["SGLANG_NVIDIA_MEGAKERNEL_ROLLOUT_LOCAL_QUERY"] = "0"
+            self.assertFalse(self.cc.local_query_enabled())
+        self.assertTrue(self._kernel(None).local_query)
+        with patch.object(self.cc.cute, "compile", side_effect=lambda kernel, *args: kernel):
+            off = self.cc.compile_rollout.__wrapped__(
+                256, 4, 2, 7, 256, 256, 2048, True, 4096, hidden=True, local_query=False
+            )
+        self.assertFalse(off.local_query)
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "the rollout kernels need CUDA")
 class CorrectorRolloutKernelParity(unittest.TestCase):
-    """GPU: the latency-hidden rollout (R4-F) proposes the same tokens and writes the same
-    q, bit for bit, as the previous kernel, greedy and sampled (a partially filled
-    window, a greedy request inside a sampled batch), K4 and K7 block sizes."""
+    """GPU: the latency-hidden rollout (R4-F, with and without the local cross query)
+    proposes the same tokens and writes the same q, bit for bit, as the previous kernel,
+    greedy and sampled (a partially filled window, a greedy request inside a sampled
+    batch), K4 and K7 block sizes."""
 
     def test_tokens_and_q_are_bitwise_equal(self):
         from sglang.srt.speculative.domino_corrector import TransformerCorrector
@@ -476,14 +490,18 @@ class CorrectorRolloutKernelParity(unittest.TestCase):
         for slots in (4, 7):
             for sampled in (False, True):
                 kernels = {}
-                for value in ("0", "1"):
-                    with patch.dict(os.environ, {"SGLANG_NVIDIA_MEGAKERNEL_R4F": value}):
-                        kernels[value] = ClusterRollout(
+                for value, local in (("0", "1"), ("1", "0"), ("1", "1")):
+                    env = {
+                        "SGLANG_NVIDIA_MEGAKERNEL_R4F": value,
+                        "SGLANG_NVIDIA_MEGAKERNEL_ROLLOUT_LOCAL_QUERY": local,
+                    }
+                    with patch.dict(os.environ, env):
+                        ro = ClusterRollout(
                             plan=corr._rollout_plan(slots), corrector=corr, embed_proj=proj,
                             token_inputs=tokens, slots=slots, pool=pool, sampled=sampled,
                         )
-                self.assertEqual(kernels["1"].variant, "r4f")
-                self.assertEqual(kernels["0"].variant, "v5mk")
+                    kernels[ro.variant] = ro
+                self.assertEqual(sorted(kernels), ["r4f", "r4f+lq", "v5mk"])
                 for bs in (1, 3):
                     with self.subTest(slots=slots, sampled=sampled, bs=bs):
                         h = torch.randn((bs, slots, hidden), device=dev).to(torch.bfloat16)
@@ -512,8 +530,9 @@ class CorrectorRolloutKernelParity(unittest.TestCase):
                             ro.run(**inputs, out=out, q_out=q if sampled else None)
                             outs[value] = (out, q)
                         torch.cuda.synchronize()
-                        self.assertTrue(torch.equal(outs["0"][0], outs["1"][0]))
-                        self.assertTrue(torch.equal(outs["0"][1], outs["1"][1]))
+                        for variant in ("r4f", "r4f+lq"):
+                            self.assertTrue(torch.equal(outs["v5mk"][0], outs[variant][0]), variant)
+                            self.assertTrue(torch.equal(outs["v5mk"][1], outs[variant][1]), variant)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "the pool head's selects need CUDA")
