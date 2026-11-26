@@ -20,7 +20,8 @@ consumer: one 7-CTA cluster per row), which the producer triggers after its PDL 
 
 Mailboxes: [hop, parity, TP, rows cap, 7168] BF16 (``LayerComm``); hop 2L = layer L's
 o_proj, 2L + 1 its down. Serving replays parity 0 every round: a slot's reuse distance is
-a whole round, as for the target's graph-baked parity.
+a whole round, as for the target's graph-baked parity, so a serving build allocates one
+parity and only the rows its widest batch needs (tests keep both parities and 64 rows).
 
 Numerics (declared, chain.py): the side-1 conv runs on each rank's partial before the
 all-reduce (SGLang: after it), and the fused hops round at the target consumer's BF16
@@ -116,11 +117,15 @@ class LayerShapes:
 
 class LayerComm:
     """Lamport mailboxes of the draft hops over ``group`` (multicast symm_mem):
-    [hops, parity, TP, MAX_ROWS, 7168] BF16."""
+    [hops, parities, TP, rows, 7168] BF16 (``rows`` <= MAX_ROWS: the widest batch served;
+    ``parities`` 1 when every round replays parity 0)."""
 
-    def __init__(self, group, device, tp, rank, layers):
+    def __init__(self, group, device, tp, rank, layers, *, rows=MAX_ROWS, parities=2):
+        if not 0 < rows <= MAX_ROWS or parities not in (1, 2):
+            raise ValueError(f"mailbox rows {rows} (cap {MAX_ROWS}), parities {parities}")
         self.tp, self.rank, self.hops = tp, rank, 2 * layers
-        shape = (self.hops, 2, tp, MAX_ROWS, HIDDEN)
+        self.rows, self.parities = int(rows), int(parities)
+        shape = (self.hops, self.parities, tp, self.rows, HIDDEN)
         self.buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=device)
         handle = symm_mem.rendezvous(self.buffer, group)
         self.mc = int(handle.multicast_ptr or 0)
@@ -134,7 +139,7 @@ class LayerComm:
         return self.buffer[hop, parity]
 
     def mc_slot(self, hop, parity):
-        return self.mc + (hop * 2 + parity) * self.buffer[0, 0].numel() * 2
+        return self.mc + (hop * self.parities + parity) * self.buffer[0, 0].numel() * 2
 
     def assert_disjoint(self, *targets):
         own = device_ranges(self.buffer)
@@ -155,9 +160,9 @@ class LayerComm:
 
 
 @cache
-def compile_fused(k, silu, rows, tp, block, deadline_ns):
+def compile_fused(k, silu, rows, tp, block, deadline_ns, box_rows=MAX_ROWS):
     width = 2 * k if silu else k
-    box = fake((tp, MAX_ROWS, HIDDEN), (MAX_ROWS * HIDDEN, HIDDEN, 1))
+    box = fake((tp, box_rows, HIDDEN), (box_rows * HIDDEN, HIDDEN, 1))
     x, w = fake((rows, width), (width, 1)), fake((HIDDEN, k), (k, 1))
     delta = fake((rows, DELTA), (DELTA, 1))
     base = fake((2 * TAPS, HIDDEN), (HIDDEN, 1), torch.float32)
@@ -171,9 +176,9 @@ def compile_fused(k, silu, rows, tp, block, deadline_ns):
 
 
 @cache
-def compile_producer(k, silu, rows, tp, block):
+def compile_producer(k, silu, rows, tp, block, box_rows=MAX_ROWS):
     width = 2 * k if silu else k
-    box = fake((tp, MAX_ROWS, HIDDEN), (MAX_ROWS * HIDDEN, HIDDEN, 1))
+    box = fake((tp, box_rows, HIDDEN), (box_rows * HIDDEN, HIDDEN, 1))
     x, w = fake((rows, width), (width, 1)), fake((HIDDEN, k), (k, 1))
     delta = fake((rows, DELTA), (DELTA, 1))
     base = fake((2 * TAPS, HIDDEN), (HIDDEN, 1), torch.float32)
@@ -185,10 +190,10 @@ def compile_producer(k, silu, rows, tp, block):
 
 
 @cache
-def compile_consumer(rows, tp, deadline_ns):
+def compile_consumer(rows, tp, deadline_ns, box_rows=MAX_ROWS):
     """The target's all-reduce consumer (nb = 0: residual add + RMSNorm), as
     ``oproj.prepared.compile_oproj("consumer")`` builds it."""
-    box = fake((tp, MAX_ROWS, HIDDEN), (MAX_ROWS * HIDDEN, HIDDEN, 1))
+    box = fake((tp, box_rows, HIDDEN), (box_rows * HIDDEN, HIDDEN, 1))
     eps = cutlass.Float32(1e-6)
     row, weight = dynamic_fake(2), fake((HIDDEN,), (1,))
     tail = (row, dynamic_fake(3), weight, weight, weight, row, None, None, eps, eps)
@@ -254,7 +259,9 @@ class _Layer:
 class _Width:
     """One batch width's activations and hop kernels."""
 
-    def __init__(self, rows, shapes, device, deadline_ns, fused_rows=FUSED_ROWS):
+    def __init__(
+        self, rows, shapes, device, deadline_ns, fused_rows=FUSED_ROWS, box_rows=MAX_ROWS
+    ):
         new = lambda width: torch.empty(  # noqa: E731
             rows, width, dtype=torch.bfloat16, device=device
         )
@@ -272,15 +279,17 @@ class _Width:
         tp, block = shapes.tp, shapes.block
         if self.fused:
             self.attn_hop = compile_fused(
-                shapes.heads * 128, False, rows, tp, block, deadline_ns
+                shapes.heads * 128, False, rows, tp, block, deadline_ns, box_rows
             )
             self.mlp_hop = compile_fused(
-                shapes.inter, True, rows, tp, block, deadline_ns
+                shapes.inter, True, rows, tp, block, deadline_ns, box_rows
             )
         else:
-            self.attn_hop = compile_producer(shapes.heads * 128, False, rows, tp, block)
-            self.mlp_hop = compile_producer(shapes.inter, True, rows, tp, block)
-            self.consumer = compile_consumer(rows, tp, deadline_ns)
+            self.attn_hop = compile_producer(
+                shapes.heads * 128, False, rows, tp, block, box_rows
+            )
+            self.mlp_hop = compile_producer(shapes.inter, True, rows, tp, block, box_rows)
+            self.consumer = compile_consumer(rows, tp, deadline_ns, box_rows)
 
 
 class DraftLayerChain:
@@ -299,8 +308,8 @@ class DraftLayerChain:
     ):
         """``fused_rows``: the widest batch the one-launch ``DraftFused`` hop serves."""
         for rows in shapes.widths:
-            if rows % shapes.block or not 0 < rows <= MAX_ROWS:
-                raise ValueError(f"width {rows}: block {shapes.block}, cap {MAX_ROWS}")
+            if rows % shapes.block or not 0 < rows <= comm.rows:
+                raise ValueError(f"width {rows}: block {shapes.block}, cap {comm.rows}")
         if len(layers) * 2 > comm.hops:
             raise ValueError(f"{len(layers)} layers need {2 * len(layers)} hops")
         self.shapes, self.comm = shapes, comm
@@ -313,7 +322,7 @@ class DraftLayerChain:
         self.eps = cutlass.Float32(shapes.eps)
         self.conv, self.norm = compile_conv(arch, shapes.block), compile_norm(arch)
         self.widths = {
-            rows: _Width(rows, shapes, self.device, deadline_ns, fused_rows)
+            rows: _Width(rows, shapes, self.device, deadline_ns, fused_rows, comm.rows)
             for rows in shapes.widths
         }
         self.rank = cutlass.Int32(shapes.rank)

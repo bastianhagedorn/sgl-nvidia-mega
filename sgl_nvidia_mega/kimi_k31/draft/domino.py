@@ -269,8 +269,15 @@ class DominoDraftLayers:
             inter=int(first.mlp.down_proj.weight.shape[1]),
             eps=float(first.input_layernorm.variance_epsilon),
         )
+        # Serving replays parity 0 every round: one parity, the widest batch's rows.
         comm = LayerComm(
-            group.device_group, device, shapes.tp, shapes.rank, layers=self._layers
+            group.device_group,
+            device,
+            shapes.tp,
+            shapes.rank,
+            layers=self._layers,
+            rows=max(widths),
+            parities=1,
         )
         targets = (*INSTANCES, self._ar_fusion_buffers()) if INSTANCES else ()
         self.chain = DraftLayerChain(

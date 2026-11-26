@@ -11,7 +11,9 @@ W_UV output width):
   evaluation of the same layers (FP32 weights, activations and all-reduces). SGLang's
   path (DFlashDecoderLayer with the grouped conv and BF16 all-reduces, modelled here in
   torch) is reported against the same yardstick, and the chain against it;
-- a second eager run and a CUDA-graph replay equal the first run bit for bit.
+- a second eager run and a CUDA-graph replay equal the first run bit for bit;
+- a chain over serving-sized mailboxes (the widest width's rows, one parity, as the
+  spec builds them) equals it bit for bit too.
 
 Weights: random draft-shaped ones, or the v2 draft's TP8 shards with ``--draft DIR``
 (Kimi-K3.1-Dflash2-Preview-v2's model.safetensors). Run by hand, 8 ranks:
@@ -192,6 +194,11 @@ class _Case:
             )
             comm = LayerComm(self.group, self.dev, self.world, self.rank, layers=LAYERS)
             chain = DraftLayerChain(shapes, layers, final, comm)
+            serving_comm = LayerComm(
+                self.group, self.dev, self.world, self.rank, layers=LAYERS,
+                rows=max(widths), parities=1,
+            )
+            serving = DraftLayerChain(shapes, layers, final, serving_comm)
             for rows in widths:
                 x0 = self.full((rows, H), 4242 + rows, self.x_std)
                 out = torch.empty(rows, H, dtype=BF, device=self.dev)
@@ -211,6 +218,8 @@ class _Case:
                     torch.cuda.current_stream().wait_stream(s)
                     replayed.zero_()
                     graph.replay()
+                    sized = torch.empty_like(out)
+                    serving.run(x0, sized, 0, self.hook)
                     torch.cuda.synchronize()
                 rel = float((out.float() - exact).norm() / exact.norm())
                 sglang_rel = float((sglang - exact).norm() / exact.norm())
@@ -228,7 +237,9 @@ class _Case:
                     failures.append(f"{key}: a second run differs")
                 if not torch.equal(out, replayed):
                     failures.append(f"{key}: the graph replay differs")
-            del chain, comm
+                if not torch.equal(out, sized):
+                    failures.append(f"{key}: the serving-sized mailboxes differ")
+            del chain, comm, serving, serving_comm
             torch.cuda.synchronize()
             self.dist.barrier(group=self.group)
         return failures
