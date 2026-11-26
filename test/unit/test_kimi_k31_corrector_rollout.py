@@ -35,7 +35,10 @@ def _tiny_stock(*, width=256, heads=4, window=256, vocab=4096, pool=2048, block=
         corrector=corrector,
         embed_proj=embed_proj,
         token_inputs=torch.zeros((vocab, width), dtype=torch.bfloat16),
-        context=types.SimpleNamespace(),
+        # CorrectorContext.kv: [1 + slots x window, corrector layers, 2 x d_model]
+        context=types.SimpleNamespace(
+            kv=torch.zeros((1 + max_bs * window, 2, 2 * width), dtype=torch.bfloat16)
+        ),
         lm_head="lm_head",
         tp_group="tp_group",
         vocab_size=vocab,
@@ -152,6 +155,7 @@ class MegakernelCorrectorSampler(unittest.TestCase):
         stock = _tiny_stock(sampled=False)
         bs, block = 3, 5
         stock.context = types.SimpleNamespace(
+            kv=stock.context.kv,
             gather=lambda idx, pos: (
                 torch.zeros((bs, 256, 2, 512), dtype=torch.bfloat16),
                 torch.ones((bs, 256), dtype=torch.bool),
@@ -184,6 +188,7 @@ class MegakernelCorrectorSampler(unittest.TestCase):
         the hook hands the kernel a unit-stride copy."""
         stock = _tiny_stock(sampled=False)
         stock.context = types.SimpleNamespace(
+            kv=stock.context.kv,
             gather=lambda idx, pos: (
                 torch.zeros((1, 256, 2, 512), dtype=torch.bfloat16),
                 torch.ones((1, 256), dtype=torch.bool),
@@ -214,6 +219,74 @@ class MegakernelCorrectorSampler(unittest.TestCase):
         self.assertEqual(why, [])
         self.assertFalse(sampler.sampling_enabled)
         self.assertEqual(sampler._noise.numel(), 1)
+
+    def _staging_stock(self, bs, block, sampled):
+        stock = _tiny_stock(sampled=sampled, block=block)
+        calls = []
+
+        def gather(idx, pos):
+            calls.append(("gather", idx.tolist(), pos.tolist()))
+            ctx = torch.arange(bs * 256 * 2 * 512, dtype=torch.float32)
+            valid = torch.arange(bs * 256).view(bs, 256) % 3 != 0
+            return ctx.view(bs, 256, 2, 512).to(torch.bfloat16), valid
+
+        stock.context = types.SimpleNamespace(kv=stock.context.kv, gather=gather)
+        return stock, calls
+
+    def _hook(self, sampler, bs, block, scores):
+        runs = []
+        sampler._rollout = types.SimpleNamespace(run=lambda **kw: runs.append(kw))
+        hidden = torch.randn((bs * block, 64)).to(torch.bfloat16)
+        batch = types.SimpleNamespace(
+            input_ids=torch.arange(bs * block) + 100,
+            req_pool_indices=torch.arange(bs) + 2,
+            positions=torch.arange(bs * block) + 40,
+        )
+        with patch.object(self.mod, "corrector_unary_scores", scores):
+            sampler.capture_hook(
+                None, types.SimpleNamespace(hidden_states=hidden), batch, bs * block
+            )
+        return runs, hidden, batch
+
+    def test_the_rollouts_layer_independent_inputs_match_the_in_line_ones(self):
+        """Staged by the head hook (a capture: forked stream) or in line (no capture),
+        the rollout gets SGLang's anchors, context window, its validity and the two
+        input projections, bitwise, from the sampler's static buffers."""
+        bs, block = 3, 5
+        pool = torch.arange(bs * 2048).view(bs, 2048) % 4096
+        scores = lambda *a, **k: (None, torch.zeros((bs, 4, 2048), dtype=torch.bfloat16), pool)  # noqa: E731
+        stock, calls = self._staging_stock(bs, block, sampled=False)
+        sampler, _, _ = self.mod.build_corrector_sampler(lambda max_bs: stock, graph_bs=[1, 2, 3])
+        # no capture: the head hook stages nothing, the tail hook stages in line
+        sampler.capture_head_hook(None, types.SimpleNamespace(input_ids=torch.zeros(bs * block)))
+        self.assertIsNone(sampler._staged_bs)
+        (kw,), hidden, batch = self._hook(sampler, bs, block, scores)
+        self.assertEqual(calls, [("gather", [2, 3, 4], [40, 45, 50])])
+        self.assertEqual(kw["anchors"].tolist(), [100, 105, 110])
+        self.assertEqual(kw["anchors"].dtype, torch.int64)
+        ctx, valid = stock.context.gather(batch.req_pool_indices, torch.zeros(bs))
+        self.assertTrue(torch.equal(kw["context"], ctx))
+        self.assertTrue(torch.equal(kw["valid"], valid.to(torch.uint8)))
+        self.assertEqual(kw["valid"].dtype, torch.uint8)
+        rows = hidden.view(bs, block, -1)[:, 1:]
+        self.assertTrue(torch.equal(kw["hidden_query"], stock.corrector.input_hidden(rows)))
+        self.assertTrue(torch.equal(kw["hidden_part"], torch.nn.functional.linear(rows.float(), sampler._hidden_head)))
+        for name in ("anchors", "hidden_query", "hidden_part", "context", "valid"):
+            self.assertTrue(kw[name].is_contiguous(), name)
+            self.assertEqual(kw[name].shape[0], bs, name)
+
+    def test_a_head_hook_staging_is_consumed_by_its_own_capture_only(self):
+        """The tail hook reads the head hook's staging only for the batch size it
+        staged, once; any other size stages in line."""
+        bs, block = 2, 5
+        scores = lambda *a, **k: (None, torch.zeros((bs, 4, 2048), dtype=torch.bfloat16), torch.zeros((bs, 2048), dtype=torch.int64))  # noqa: E731
+        stock, calls = self._staging_stock(bs, block, sampled=True)
+        sampler, _, _ = self.mod.build_corrector_sampler(lambda max_bs: stock, graph_bs=[1, 2])
+        sampler._staged_bs = 1  # a staging of another size: not used
+        sampler._prep_stream = None  # CPU: the in-line path
+        self._hook(sampler, bs, block, scores)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(sampler._staged_bs)
 
     def test_it_refuses_what_its_rollout_does_not_run(self):
         cases = {
@@ -272,6 +345,11 @@ class K31DFlashRuntimeCorrectorRollout(K31DFlashRuntimeCorrectorDraft):
         )
         self.assertIn(("corrector_sampler", 8), self.calls)
         self.assertIsInstance(runtime._sampler, MegakernelCorrectorDraftSampler)
+        # the rollout's layer-independent inputs are staged from the draft graph's head
+        self.assertEqual(
+            self.bindings["draft_model_runner"].capture_head_hooks,
+            [runtime._sampler.capture_head_hook],
+        )
         self.assertIs(runtime._sampler.q_out, self.stock.q_out)
         # it proposes the q a sampled accept reads
         self.assertTrue(runtime._proposes_q())

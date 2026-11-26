@@ -113,6 +113,7 @@ SGLANG_READS = {
         "enable_num_token_non_padded",
     ),
     "srt/model_executor/forward_mode.py": ("CaptureHiddenMode", "ForwardMode"),
+    "srt/model_executor/model_runner.py": ("capture_head_hooks",),
     "srt/runtime_context.py": ("get_disagg", "get_exec", "get_parallel", "get_spec"),
     "srt/arg_groups/fields/disagg.py": ("disaggregation_mode",),
     "srt/mem_cache/memory_pool.py": ("req_generation",),
@@ -361,6 +362,9 @@ class K31DFlashRuntime:
         self._embed_module = None
         self._block_bufs = None
         draft_built = built_megakernel(self.draft_model)
+        # A layer chain that serves the draft graph's forward but offers no head or aux
+        # (the Domino draft's, draft/domino.py): the phase line names it.
+        self._draft_layers = getattr(draft_built, "draft_layers_on_chain", None)
         self._draft_chain = NO_DRAFT_CHAIN
         if any(chain is draft_built for chain in DRAFT_CHAINS):
             self._draft_chain = draft_built
@@ -523,6 +527,11 @@ class K31DFlashRuntime:
             corrector_mk, corrector_why, head_why = build_corrector_sampler(
                 pull("corrector_sampler"), graph_bs=graph_bs
             )
+            if corrector_mk is not None:
+                # Stages the rollout's layer-independent inputs beside the draft layers.
+                self._draft_runner.capture_head_hooks.append(
+                    corrector_mk.capture_head_hook
+                )
         if draft_mk:
             # The draft graph runs only its captured sizes: the head serves each.
             self._round_bs = frozenset(graph_bs)
@@ -558,6 +567,8 @@ class K31DFlashRuntime:
                 aux = f"mk at batch sizes {aux_bs}, else sglang"
             commit = "mk" if kda_mk else "sglang" if self._recurrent_commit else "-"
             draft = "mk" if draft_mk else "sglang"
+            if not draft_mk and self._draft_layers is not None:
+                draft = f"mk layers ({self._draft_layers})"
             if self._corrector is not None:
                 if corrector_mk is None:
                     draft += " (transformer corrector)"

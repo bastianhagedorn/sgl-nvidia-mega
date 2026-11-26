@@ -251,6 +251,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "draft_model_runner": types.SimpleNamespace(
                 runner_ids=types.SimpleNamespace(space=lambda kind: None),
                 token_to_kv_pool="draft pool",
+                capture_head_hooks=[],
                 forward=lambda fb: (
                     log("draft_forward") or types.SimpleNamespace(can_run_graph=True)
                 ),

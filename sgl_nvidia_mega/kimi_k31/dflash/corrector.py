@@ -15,6 +15,14 @@ rollout replaced inside the draft graph:
 * the whole block's rollout in one CuTe launch (one 8-CTA cluster per request) instead
   of ~30 launches per slot.
 
+Inside the draft graph the rollout's inputs that do not depend on the draft layers (the
+block anchors, the corrector's context window and its validity, each slot's Exp(1)
+noise) are staged on a forked stream from the graph's head (``capture_head_hook``), so
+they run beside the layers; the two corrector input projections of the layers' hidden
+states run on a second forked stream beside the candidate-pool head. Both join before
+the rollout. The ops, their inputs and their order are SGLang's, so the values are
+bitwise the same as computing them in line (the noise draws keep their order too).
+
 The eager draft (a batch past the captured graphs) keeps SGLang's sampler.
 """
 
@@ -38,6 +46,7 @@ SGLANG_READS = {
         "corrector",
         "block_size",
         "context",
+        "kv",
         "token_inputs",
         "lm_head",
         "embed_proj",
@@ -131,6 +140,31 @@ class MegakernelCorrectorDraftSampler:
             dtype=torch.float32,
             device=stock.out.device,
         )
+        device = stock.out.device
+        max_bs = int(stock.max_bs)
+        # The forked streams of the draft graph (None off CUDA: everything in line).
+        cuda = device.type == "cuda"
+        self._prep_stream = torch.cuda.Stream(device=device) if cuda else None
+        self._proj_stream = torch.cuda.Stream(device=device) if cuda else None
+        # Staged by the head hook, read by the rollout after the join: graph-static
+        # buffers, sized for the largest captured batch.
+        window = int(corrector.context_window)
+        kv = stock.context.kv
+        self._anchors = torch.empty((max_bs,), dtype=torch.int64, device=device)
+        self._context = torch.empty(
+            (max_bs, window, *kv.shape[1:]), dtype=kv.dtype, device=device
+        )
+        self._valid = torch.empty((max_bs, window), dtype=torch.uint8, device=device)
+        self._hidden_query = torch.empty(
+            (max_bs, self.slots, width), dtype=corrector.input_hidden.weight.dtype,
+            device=device,
+        )
+        self._hidden_part = torch.empty(
+            (max_bs, self.slots, self._hidden_head.shape[0]), dtype=torch.float32,
+            device=device,
+        )
+        # The batch size the head hook staged in the capture in progress (None: none).
+        self._staged_bs: Optional[int] = None
 
     # ---- SGLang's sampler interface
 
@@ -144,6 +178,43 @@ class MegakernelCorrectorDraftSampler:
         """An eager block: SGLang's rollout."""
         return self._stock.propose(**kwargs)
 
+    def _stage(self, forward_batch, bs: int) -> None:
+        """The rollout's inputs that the draft layers do not produce: anchors, context
+        window and its validity, and (sampled) each slot's noise, into the static
+        buffers. SGLang's ops in SGLang's order."""
+        stock, block, slots, pool = self._stock, self.block_size, self.slots, self.pool
+        # A block's first id is its anchor; the kernel reads [bs] at unit stride.
+        self._anchors[:bs].copy_(forward_batch.input_ids.view(bs, block)[:, 0])
+        context_kv, context_mask = stock.context.gather(
+            forward_batch.req_pool_indices,
+            forward_batch.positions.view(bs, block)[:, 0],
+        )
+        self._context[:bs].copy_(context_kv)
+        self._valid[:bs].copy_(context_mask)
+        if self.sampling_enabled:
+            # The draws SGLang's rollout makes, one [bs, pool] Exp(1) tensor per slot.
+            noise = self._noise[: slots * bs * pool].view(slots, bs, pool)
+            for slot in range(slots):
+                noise[slot].exponential_()
+
+    def _project(self, hidden, bs: int) -> None:
+        """The corrector's two input projections of the layers' hidden states."""
+        corrector = self._stock.corrector
+        self._hidden_query[:bs].copy_(corrector.input_hidden(hidden))
+        self._hidden_part[:bs].copy_(F.linear(hidden.to(torch.float32), self._hidden_head))
+
+    def capture_head_hook(self, runner, forward_batch) -> None:
+        """Draft graph head hook: stages the rollout's layer-independent inputs on a
+        forked stream, beside the draft layers; ``capture_hook`` joins it."""
+        del runner
+        if self._prep_stream is None or not torch.cuda.is_current_stream_capturing():
+            return
+        bs = int(forward_batch.input_ids.shape[0]) // self.block_size
+        self._prep_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._prep_stream):
+            self._stage(forward_batch, bs)
+        self._staged_bs = bs
+
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         """Draft graph tail hook: the block's proposals (and, sampled, each slot's q over
         the pool) into ``out`` / ``candidate_out`` / ``q_out``."""
@@ -152,10 +223,17 @@ class MegakernelCorrectorDraftSampler:
         block, slots, pool = self.block_size, self.slots, self.pool
         bs = out.hidden_states.shape[0] // block
         hidden = out.hidden_states.view(bs, block, -1)[:, 1:]
-        context_kv, context_mask = stock.context.gather(
-            forward_batch.req_pool_indices,
-            forward_batch.positions.view(bs, block)[:, 0],
-        )
+        main = torch.cuda.current_stream() if self._proj_stream is not None else None
+        staged, self._staged_bs = self._staged_bs == bs, None
+        if not staged:
+            self._stage(forward_batch, bs)
+        if main is not None:
+            # The projections beside the candidate-pool head.
+            self._proj_stream.wait_stream(main)
+            with torch.cuda.stream(self._proj_stream):
+                self._project(hidden, bs)
+        else:
+            self._project(hidden, bs)
         if self._head is not None:
             unary_scores, candidate_ids = self._head(hidden)
         else:
@@ -168,25 +246,19 @@ class MegakernelCorrectorDraftSampler:
                 candidate_pool_size=stock.candidate_pool_size,
                 in_cuda_graph=True,
             )
-        corrector = stock.corrector
-        hidden_query = corrector.input_hidden(hidden)
-        hidden_part = F.linear(hidden.to(torch.float32), self._hidden_head)
+        if main is not None:
+            main.wait_stream(self._proj_stream)
+            if staged:
+                main.wait_stream(self._prep_stream)
         noise = None
         if self.sampling_enabled:
-            # The draws SGLang's rollout makes, one [bs, pool] Exp(1) tensor per slot.
             noise = self._noise[: slots * bs * pool].view(slots, bs, pool)
-            for slot in range(slots):
-                noise[slot].exponential_()
         self._rollout.run(
-            # A block's first id is its anchor; the kernel reads [bs] at unit stride (a
-            # [1] view keeps its block stride through .contiguous()).
-            anchors=forward_batch.input_ids.view(bs, block)[:, 0].clone(
-                memory_format=torch.contiguous_format
-            ),
-            hidden_query=hidden_query,
-            hidden_part=hidden_part,
-            context=context_kv,
-            valid=context_mask.to(torch.uint8),
+            anchors=self._anchors[:bs],
+            hidden_query=self._hidden_query[:bs],
+            hidden_part=self._hidden_part[:bs],
+            context=self._context[:bs],
+            valid=self._valid[:bs],
             base=unary_scores.contiguous(),
             candidate_ids=candidate_ids.contiguous(),
             noise=noise,

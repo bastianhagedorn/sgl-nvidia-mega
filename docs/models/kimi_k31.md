@@ -56,9 +56,19 @@ target's all-reduce consumer on multicast mailboxes), gate_up, and the attention
 fused_a, query (with the block's KV insert) and W_UV. The attention core stays SGLang's
 rank-local window MLA, on the megakernel's FP8 query, when the draft attention is
 rank-local: without DCP, or with an SGLang that runs the draft's window attention
-rank-local over a replicated draft pool under DCP. With DCP-sharded draft KV (or a pool
+rank-local under DCP (over its rank-local window ring next to the DCP-sharded draft
+pool, which the DFlash runtime fills and writes the draft block into, or over a
+replicated draft pool). With DCP-sharded draft KV (or a pool
 that is not plain FP8 MLA) the chain runs SGLang's whole MLA sublayer as its attention,
 logged once with the reason: the MK attention around SGLang's DCP query all-gather and
 LSE combine measured no gain. Numerics are tolerance (the side-1 conv on each rank's
 partial, the all-reduce's rank-order sum, the query's own accumulation order before its
 FP8 rounding).
+
+With the corrector's head and rollout on the megakernel, the whole draft (the layer chain,
+the candidate-pool head and the rollout) is one draft CUDA graph per batch size. Inside
+it, the rollout's inputs that the layers do not produce (the block anchors, the
+corrector's context window and its validity, each slot's noise) are staged on a forked
+stream from the graph's head, beside the layers, and the corrector's two input
+projections run on a second forked stream beside the pool head. Both are bitwise-neutral
+(the same ops in the same order, only on other streams).

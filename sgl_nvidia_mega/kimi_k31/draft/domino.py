@@ -210,6 +210,8 @@ class DominoDraftLayers:
     weights."""
 
     widths: tuple[int, ...] = ()
+    # What the DFlash runtime's phase line names (it runs no head or aux of its own).
+    draft_layers_on_chain = "domino layer chain"
     draft_sampler = None
     speculative_runtime_hooks = None
     draft_loop = draft_extend = begin_draft_round = graph_variants = None
@@ -485,7 +487,7 @@ class DominoDraftLayers:
         self._log(
             "NVIDIA megakernel: draft MK attention on (fused_a, query + KV insert, value "
             "on MK; core = SGLang's rank-local window MLA over %s rows)",
-            "replicated" if int(parallel.attn_dcp_size) > 1 else "rank-local",
+            "replicated or window-ring" if int(parallel.attn_dcp_size) > 1 else "rank-local",
         )
         return True
 
