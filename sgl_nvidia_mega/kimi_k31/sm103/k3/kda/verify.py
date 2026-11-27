@@ -39,16 +39,19 @@ SM103_TP8_VERIFY: dict = {
     (10, 5): (0, 8, 4, 4),
     (11, 5): (0, 8, 4, 4),
     (12, 5): (0, 8, 4, 4),
-    # Q6 (K5) Breq 3-10 (18-60 rows): the schedule Q5 and Q8 share at the same Breq (4 CTAs per head, bitwise
-    # vs the default 8), not swept at Q6; Breq 2 (12 rows) keeps the default 8, as Q5 Breq 2 (10 rows).
+    # Q6 (K5) Breq 2-10 (12-60 rows), swept on the same chain (10 bitwise schedules per Breq; GEMM end -> o-proj
+    # producer end, us): Breq 2 the default 8 CTAs 10.25 -> 9.72; Breq 5 (0, 8, 2, 4) 12.80 -> 12.66; Breq 6 (0, 8, 4, 4)
+    # 15.55 -> 13.75; Breq 10 (0, 8, 3, 4) 20.18 -> 18.39. Breq 3-4 and 7-9 keep the 4-CTA schedule Q5 / Q8 had shared
+    # (already the fastest there); Breq 1 keeps the default 8 CTAs (8.63 us, the best alternative 8.73).
+    (2, 6): (0, 8, 2, 4),
     (3, 6): (0, 8, 2, 4),
     (4, 6): (0, 8, 2, 4),
-    (5, 6): (0, 8, 2, 4),
-    (6, 6): (0, 8, 4, 4),
+    (5, 6): (0, 8, 1, 4),
+    (6, 6): (0, 8, 3, 4),
     (7, 6): (0, 8, 3, 4),
     (8, 6): (0, 8, 3, 4),
     (9, 6): (0, 8, 3, 4),
-    (10, 6): (0, 8, 3, 4),
+    (10, 6): (0, 16, 4, 4),
     (2, 8): (0, 16, 2, 8),
     (3, 8): (0, 16, 2, 8),
     (4, 8): (0, 8, 2, 4),

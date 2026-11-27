@@ -379,23 +379,32 @@ def merge_rows(heads, batch, sms):
 # 45 25.81 -> 23.94, 48 25.90 -> 24.03, 50 25.99 -> 24.11, 55 26.11 -> 24.26, 56 25.87 ->
 # 24.26, 60 27.65 -> 24.77, 64 27.91 -> 24.58. Fewer, full CTAs (8 rows: every thread
 # merges) leave SMs to the o-proj; R 2 / 4 win where the decode's own CTAs leave few.
+# Q6 (K5) widths, same bench (2 passes, 15 trials), R16 -> this table (merge_rows' fallback): 6 20.35 -> 19.39
+# (20.16), 12 21.89 -> 19.20 (20.48), 18 23.65 -> 21.31 (21.73), 36 27.65 -> 23.29 (23.71), 42 25.70 -> 23.74
+# (23.93), 54 25.76 -> 24.19 (24.25); 24 / 30 / 48 / 60 keep their Q5 / Q8 entries (best or within 0.1 us).
 PUSHED_MERGE = {
     12: {
         5: (2, True),
+        6: (2, True),
         8: (4, True),
         10: (4, True),
+        12: (4, True),
         15: (8, True),
         16: (8, True),
+        18: (8, False),
         20: (8, False),
         24: (8, False),
         25: (4, True),
         30: (4, False),
         32: (4, True),
         35: (4, False),
+        36: (4, True),
         40: (8, False),
+        42: (8, True),
         45: (8, True),
         48: (8, True),
         50: (8, True),
+        54: (8, True),
         55: (8, True),
         56: (8, True),
         60: (8, True),
