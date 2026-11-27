@@ -48,10 +48,16 @@ class K31DFlashPrewarm(K31DFlashRoundLevers):
         self.target.kda_commit = kda_commit
         from sgl_nvidia_mega.kimi_k31.dflash import commit
 
+        self.dcp = False
         for target, name, value in (
             (commit.KdaCommit, "_kda_state_tensors", staticmethod(lambda s: {})),
-            (commit, "get_schedule", lambda: types.SimpleNamespace(page_size=64)),
             (commit, "mamba_track_grid", lambda page: 4 * page),
+            (self.rt, "get_schedule", lambda: types.SimpleNamespace(page_size=64)),
+            (
+                self.rt,
+                "get_parallel",
+                lambda: types.SimpleNamespace(tp_rank=0, dcp_enabled=self.dcp),
+            ),
         ):
             mocked = patch.object(target, name, value)
             mocked.start()
@@ -254,4 +260,16 @@ class RanksInStep(K31DFlashRoundLevers):
             ):
                 self.rt._ranks_in_step("cpu")
         self.assertEqual(done, [((1,), "tp8")])
+
+    def test_under_dcp_the_commit_compiles_for_the_allocators_page(self):
+        """The radix tree pages at the KV allocator's DCP-widened page (built after the
+        pre-warm); the KDA commit's track interval, which keys its compile, follows it."""
+        self.dcp = True
+        self.bindings["target_worker"].model_runner.token_to_kv_pool_allocator = (
+            types.SimpleNamespace(page_size=512)
+        )
+        runtime = self._runtime()
+        self._prewarm(runtime, max_bs=1)
+        (kw,) = self.kda_launches
+        self.assertEqual(kw["track_interval"], 4 * 512)
 
