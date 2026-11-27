@@ -1943,8 +1943,9 @@ class K31VerifyQ5(unittest.TestCase):
             self.assertEqual(schedule(4, 5, 0, heads=12), (0, 8, 2, 8))
 
     def test_q6_kda_schedules(self):
-        """Q6 (K5) Breq 2-10 take the swept TP8 schedules (4 CTAs per head: bitwise vs the default 8); one request
-        keeps the default 8 CTAs per head, and other head counts keep the default."""
+        """Q6 (K5) Breq 3-10 take the swept TP8 schedules (4 CTAs per head: bitwise vs the default 8); Breq 1-2 run
+        8 CTAs per head with the token-owned prologue below the cluster (own_below), and other head counts keep the
+        default."""
         scope = _load(
             "sm103/k3/kda/verify.py",
             {"SM103_TP8_HEADS", "SM103_TP8_VERIFY", "verify_schedule"},
@@ -1952,7 +1953,8 @@ class K31VerifyQ5(unittest.TestCase):
         )
         schedule = scope["verify_schedule"]
         expected = {
-            2: (0, 8, 2, 4),
+            1: (0, 8, 2, 8, 0, 1),
+            2: (0, 8, 2, 8, 0, 1),
             3: (0, 8, 2, 4),
             4: (0, 8, 2, 4),
             5: (0, 8, 1, 4),
@@ -1970,8 +1972,29 @@ class K31VerifyQ5(unittest.TestCase):
                 with self.subTest(requests=requests):
                     self.assertEqual(schedule(requests, 6, 0, heads=12), tactic)
                     self.assertIn(tactic[3], (4, 8))  # bitwise CTA counts only
-            self.assertEqual(schedule(1, 6, 0, heads=12), (0, 8, 2, 8))
             self.assertEqual(schedule(4, 6, 0, heads=6), (0, 8, 2, 8))
+        with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+            self.assertEqual(schedule(1, 6, 0, heads=12), (0, 8, 2, 8))
+
+    def test_kda_owned_prologue_below_the_cluster(self):
+        """own_below (schedule[5]) runs the token-owned prologue with fewer tokens than cluster CTAs; without it
+        only q == cluster does, and it never applies past the cluster or outside ReplaySSM."""
+        try:
+            from sgl_nvidia_mega.kimi_k31.sm103.k3.kda.kernel import KdaSplit
+        except ImportError as error:  # the CuTe DSL is not installed
+            self.skipTest(f"KdaSplit needs the CuTe DSL: {error}")
+
+        owned = lambda batch, schedule, tokens, replay=True: KdaSplit(  # noqa: E731
+            12, batch, 0, False, schedule, tokens, replayssm=replay
+        ).owned_tokens
+        self.assertTrue(owned(1, (0, 8, 2, 8, 0, 1), 6))  # Q6 B1: CTAs 0-5 own tokens 0-5
+        self.assertTrue(owned(2, (0, 8, 2, 8, 0, 1), 6))
+        self.assertTrue(owned(1, (0, 8, 2, 8, 0, 1), 5))
+        self.assertFalse(owned(1, (0, 8, 2, 8), 6))  # the shipped default: every CTA redoes all tokens
+        self.assertFalse(owned(2, (0, 8, 2, 4, 0, 1), 6))  # more tokens than CTAs
+        self.assertTrue(owned(1, (0, 8, 2, 8), 8))  # Q8 on 8 CTAs, with or without the field
+        self.assertTrue(owned(1, (0, 8, 2, 8, 0, 1), 8))
+        self.assertFalse(owned(1, (0, 8, 2, 8, 0, 1), 6, replay=False))
 
     def test_every_published_tp8_tail_releases_the_next_attnres_at_entry(self):
         from sgl_nvidia_mega.kimi_k31.sm103.k3.common.policy import batch_table
