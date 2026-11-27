@@ -149,7 +149,7 @@ def compile_experts(
     tensors = (x, ids, maps, *scales, flat(moe.workspace_bytes), out)
     scalars = (c.Int32(batch), *map(c.Float32, (4, 25, 0)), *box)
     if ahead:  # the next weights' (address, bytes) table
-        scalars += (fake((PREFETCH_ROWS, 2), (2, 1), c.Int64),)
+        scalars += (fake((2 * PREFETCH_ROWS,), (1,), c.Int64),)
     with torch.accelerator.device_index(device):
         return cute.compile(moe, *tensors, *scalars, make_fake_stream())
 
@@ -358,6 +358,6 @@ class PersistentExperts:
         if self.ahead.get(batch):
             if ahead is None:
                 raise ValueError(f"B{batch} experts were prepared ahead: pass its table")
-            tail = (to_cute(ahead, 16),)
+            tail = (to_cute(ahead.reshape(-1), 16),)
         code(*args, c.Int32(batch), *self.scalars, *box, *tail, stream(self.device))
         return out

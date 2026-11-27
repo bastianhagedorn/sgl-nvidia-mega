@@ -387,8 +387,8 @@ class ExpertsKernel(ExpertsGeometry):
         prefetch=False,
     ):  # fmt: skip
         super().__init__(tp, capacity)
-        # ``prefetch`` (the incremental ``stream`` producer only): a trailing
-        # [PREFETCH_ROWS, 2] (address, bytes) table of the next weights; each CTA's
+        # ``prefetch`` (the incremental ``stream`` producer only): a trailing flat
+        # [PREFETCH_ROWS x 2] (address, bytes) Int64 table of the next weights; each CTA's
         # producer pulls its share into L2 once its last weight stage is issued (the
         # experts' drain leaves HBM idle). L2 only: no output changes.
         self.prefetch = prefetch
@@ -1175,12 +1175,13 @@ class ExpertsKernel(ExpertsGeometry):
 
     @cute.jit
     def prefetch_next(self, table):
-        """This CTA's share of the (address, bytes) rows in 16 KB L2 prefetches,
-        chunks dealt round-robin over the grid in table order (zero rows skipped)."""
+        """This CTA's share of the (address, bytes) rows (``table``: flat Int64
+        [2 x PREFETCH_ROWS]) in 16 KB L2 prefetches, chunks dealt round-robin over the
+        grid in table order (zero rows skipped)."""
         cta = Int64(thread()[3])
-        workers, phase, row = Int64(self.grid), Int64(0), Int32(0)
-        while row < table.shape[0]:
-            base, nbytes = table[row, 0], table[row, 1]
+        workers, phase = Int64(self.grid), Int64(0)
+        for row in cutlass.range(PREFETCH_ROWS, unroll=1):
+            base, nbytes = table[2 * row], table[2 * row + 1]
             if (base != 0) & (nbytes > 0):
                 chunks = (nbytes + 16383) // 16384
                 index = cta - phase % workers
@@ -1196,7 +1197,6 @@ class ExpertsKernel(ExpertsGeometry):
                         prefetch_bulk(address, size.to(Int32))
                     index += workers
                 phase += chunks
-            row += 1
 
     @cute.jit
     def end_ring(self, barriers, metadata, slot, phase, issued):
@@ -2492,9 +2492,9 @@ class ExpertsKernel(ExpertsGeometry):
     @cute.kernel
     def kernel(self, args):
         x, ids, maps, w13_scales, w2_scales, workspace, output, batch, *scalars = args
-        table = None
+        ahead = None  # the next weights' prefetch table (``prefetch``)
         if cutlass.const_expr(self.prefetch):
-            table, scalars = scalars[-1], scalars[:-1]
+            ahead, scalars = scalars[-1], scalars[:-1]
         tid, warp, lane, cta = thread()
         sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         tmem_base = self.initialize(sm, maps, batch)
@@ -2577,9 +2577,9 @@ class ExpertsKernel(ExpertsGeometry):
             elif lane == 0:
                 weights = (sm, maps, w13_scales, w2_scales, ranges, experts)
                 if cutlass.const_expr(self.steal or self.dynamic):
-                    self.stream(*weights, (workspace, generation & 1), table)
+                    self.stream(*weights, (workspace, generation & 1), ahead)
                 elif cutlass.const_expr(self.streamed):
-                    self.stream(*weights, None, table)
+                    self.stream(*weights, None, ahead)
                 else:
                     self.produce(*weights)
         else:
