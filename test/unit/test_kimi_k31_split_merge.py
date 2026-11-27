@@ -1935,6 +1935,39 @@ class K31VerifyQ5(unittest.TestCase):
         with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
             self.assertEqual(schedule(4, 5, 0, heads=12), (0, 8, 2, 8))
 
+    def test_q6_breq3_to_10_run_four_ctas_per_kda_head(self):
+        """Q6 (K5) takes the schedule Q5 and Q8 share at each Breq 3-8 and Breq 8's at 9-10 (4 CTAs per head,
+        bitwise vs 8); one and two requests keep the default 8 CTAs per head."""
+        scope = _load(
+            "sm103/k3/kda/verify.py",
+            {"SM103_TP8_HEADS", "SM103_TP8_VERIFY", "verify_schedule"},
+            torch=torch,
+        )
+        schedule = scope["verify_schedule"]
+        with (
+            patch.dict("os.environ", clear=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
+        ):
+            for requests in range(3, 9):
+                with self.subTest(requests=requests):
+                    self.assertEqual(
+                        schedule(requests, 6, 0, heads=12),
+                        schedule(requests, 8, 0, heads=12),
+                    )
+                    self.assertEqual(
+                        schedule(requests, 6, 0, heads=12),
+                        schedule(requests, 5, 0, heads=12),
+                    )
+            for requests in (9, 10):
+                self.assertEqual(
+                    schedule(requests, 6, 0, heads=12), schedule(8, 8, 0, heads=12)
+                )
+            for requests in range(3, 11):
+                self.assertEqual(schedule(requests, 6, 0, heads=12)[3], 4)
+            self.assertEqual(schedule(1, 6, 0, heads=12), (0, 8, 2, 8))
+            self.assertEqual(schedule(2, 6, 0, heads=12), (0, 8, 2, 8))
+            self.assertEqual(schedule(4, 6, 0, heads=6), (0, 8, 2, 8))
+
     def test_every_published_tp8_tail_releases_the_next_attnres_at_entry(self):
         from sgl_nvidia_mega.kimi_k31.sm103.k3.common.policy import batch_table
 

@@ -37,6 +37,16 @@ SM103_TP8_VERIFY: dict = {
     (10, 5): (0, 8, 3, 4),
     (11, 5): (0, 8, 3, 4),
     (12, 5): (0, 8, 3, 4),
+    # Q6 (K5) Breq 3-10 (18-60 rows): the schedule Q5 and Q8 share at the same Breq (4 CTAs per head, bitwise
+    # vs the default 8), not swept at Q6; Breq 2 (12 rows) keeps the default 8, as Q5 Breq 2 (10 rows).
+    (3, 6): (0, 8, 2, 4),
+    (4, 6): (0, 8, 2, 4),
+    (5, 6): (0, 8, 2, 4),
+    (6, 6): (0, 8, 4, 4),
+    (7, 6): (0, 8, 3, 4),
+    (8, 6): (0, 8, 3, 4),
+    (9, 6): (0, 8, 3, 4),
+    (10, 6): (0, 8, 3, 4),
     (2, 8): (0, 8, 2, 4),
     (3, 8): (0, 8, 2, 4),
     (4, 8): (0, 8, 2, 4),
