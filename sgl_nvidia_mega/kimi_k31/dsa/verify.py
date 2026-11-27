@@ -235,8 +235,8 @@ def dcp_store_args():
     return (size, rank) if size > 1 else ()
 
 
-# Query widths the tcgen05 IndexerScore is compiled for (verify_contract: Q5 and Q8).
-VERIFY_SCORE_WIDTHS = (5, 8)
+# Query widths the tcgen05 IndexerScore is compiled for: every served block (verify_contract.SERVED_BLOCKS: Q5, Q6, Q8).
+VERIFY_SCORE_WIDTHS = (5, 6, 8)
 
 
 class VerifySelection:
@@ -438,10 +438,10 @@ class PreparedSparseVerifyMla:
         from ..verify_binding import INDEX_SCORE, INDEX_SCORE_ROWS, INDEX_SCORE_TC
 
         score = None
-        if INDEX_SCORE_TC and rows <= INDEX_SCORE_ROWS:  # opt-in (development switch)
+        if INDEX_SCORE_TC and rows <= INDEX_SCORE_ROWS:  # default (SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE=0: DeepGEMM)
             from ..sm103.dsa.index_score_tc import TcIndexerScore
 
-            # Built for the served query widths (Q5, Q8) before capture; other widths keep DeepGEMM.
+            # Built for the served query widths (Q5, Q6, Q8) before capture; other widths keep DeepGEMM.
             score = TcIndexerScore(base.device).prepare(VERIFY_SCORE_WIDTHS)
         elif INDEX_SCORE and rows <= INDEX_SCORE_ROWS:  # opt-in (development switch)
             from ..sm103.dsa.index_score import IndexerScore

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kimi K3.1 sparse verify's tcgen05 IndexerScore (sm103/dsa/index_score_tc) and the 64-CTA index front
-(sm103/dsa/index_front_s) on CPU: their development switches (both off by default), the widths the score serves, and
+(sm103/dsa/index_front_s) on CPU: their switches (the score on by default, the small front off), the widths the score serves, and
 that the verify selection asks the score object which steps it serves. The kernels are checked on a GB300: the score
 is bit for bit DeepGEMM's fp8_paged_mqa_logits on every row's valid range (declared numerics: same UMMA columns and
 FP32 reduction); the small front's q8 / gates / index keys match FusedIndexFront's up to FP32 summation order."""
@@ -43,13 +43,17 @@ class Switches(unittest.TestCase):
     def tearDown(self):
         importlib.reload(verify_binding)
 
-    def test_defaults_off(self):
+    def test_defaults(self):
         b = _reload_binding(
             SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE=None,
             SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL=None,
         )
-        self.assertFalse(b.INDEX_SCORE_TC)
+        self.assertTrue(b.INDEX_SCORE_TC)  # the tcgen05 score is the default
+        self.assertFalse(b.INDEX_SCORE)
         self.assertFalse(b.FRONT_SMALL)
+        b = _reload_binding(SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE="0")
+        self.assertFalse(b.INDEX_SCORE_TC)  # "0": DeepGEMM
+        self.assertFalse(b.INDEX_SCORE)
 
     def test_tc_switch_is_two(self):
         b = _reload_binding(SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE="2")
@@ -90,7 +94,10 @@ class Serves(unittest.TestCase):
         sel.score = SimpleNamespace(serves=lambda requests, q: q == 5)
         self.assertTrue(sel.score_serves(SimpleNamespace(batch_requests=2, query_width=5)))
         self.assertFalse(sel.score_serves(SimpleNamespace(batch_requests=2, query_width=8)))
-        self.assertEqual(dsa_verify.VERIFY_SCORE_WIDTHS, (5, 8))
+        from sgl_nvidia_mega.kimi_k31 import verify_contract
+
+        self.assertEqual(dsa_verify.VERIFY_SCORE_WIDTHS, (5, 6, 8))
+        self.assertEqual(tuple(dsa_verify.VERIFY_SCORE_WIDTHS), tuple(verify_contract.SERVED_BLOCKS))
 
 
 class Sources(unittest.TestCase):
