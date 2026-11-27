@@ -21,14 +21,29 @@ FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "
 FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "2"
 FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
 # Verify widths (rows) up to which the folded projection and the index front run; wider widths project the
-# [qkv-a | gate] rows only and run the separate index chain. 16: in serving (GB300 TP8/DCP8, ~100k context, golden AL,
-# within-job A/B vs v11mk) the front gains 0.06-0.13 ms per step at 5-16 rows, is neutral at 20-32 and costs 0.14-0.22 ms
-# at 40-64 rows (there it runs 18 us beside the MLA query, against 10 us alone). Development A/B knob.
-FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "16"))
-# "1": the folded front runs as SmallIndexFront (sm103/dsa/index_front_s: 64 CTAs, wq_b streamed through a cp.async
-# ring) at <= 32 rows instead of FusedIndexFront's 256 CTAs (development A/B switch; off: on GB300 beside the real
-# MailboxMlaQuery it is not faster, 13.6 vs 13.0 us at 5 rows, and slower alone, 7.7 vs 6.1 us).
-FRONT_SMALL = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL", "0") == "1"
+# [qkv-a | gate] rows only and run the separate index chain. With FusedIndexFront alone, 16: in serving (GB300 TP8/DCP8,
+# ~100k context, golden AL, within-job A/B vs v11mk) the front gains 0.06-0.13 ms per step at 5-16 rows, is neutral at
+# 20-32 and costs 0.14-0.22 ms at 40-64 rows (there it runs 18 us beside the MLA query, against 10 us alone). 32 (v13mk):
+# 17-32 rows run SmallIndexFront (below), whose chain to the tcgen05 score ends 3-6 us per MLA layer before
+# FusedIndexFront's at 20-32 rows (single-GPU stamps, eca5566c). "16" restores the FusedIndexFront-only range (A/B knob).
+FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "32"))
+# Which front kernel a folded width runs: FusedIndexFront (256 CTAs) or SmallIndexFront (sm103/dsa/index_front_s: 64
+# CTAs, wq_b streamed through a cp.async ring, leaving the other SMs to the MLA query and the score; 1-32 rows).
+# SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL: "2" (default) SmallIndexFront above FUSED_FRONT_MAX_ROWS rows only, so
+# every width FusedIndexFront served before keeps it; "1" SmallIndexFront at every folded width <= 32 (at 5 rows beside
+# the real MailboxMlaQuery it was not faster with the mma.sync score, 13.6 vs 13.0 us); "0" FusedIndexFront everywhere.
+FRONT_SMALL_MODE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL", "2")
+FRONT_SMALL = FRONT_SMALL_MODE == "1"
+FUSED_FRONT_MAX_ROWS = 16
+
+
+def small_front(rows: int, max_rows: int = 32) -> bool:
+    """Whether the folded index front of a ``rows``-row verify width runs as SmallIndexFront (``max_rows``: its cap)."""
+    if FRONT_SMALL_MODE == "1":
+        return rows <= max_rows
+    if FRONT_SMALL_MODE == "2":
+        return FUSED_FRONT_MAX_ROWS < rows <= max_rows
+    return False
 # The sparse verify's index score as the MK IndexerScore (sm103/dsa/index_score: one PDL kernel launched behind the
 # index query on its stream, staging the settled index-K pages before its wait) instead of DeepGEMM's
 # fp8_paged_mqa_logits, for verify widths up to INDEX_SCORE_ROWS with <= 8 rows per request. Off by default: on GB300

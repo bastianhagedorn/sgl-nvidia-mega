@@ -66,6 +66,16 @@ class Switches(unittest.TestCase):
     def test_small_front_switch(self):
         b = _reload_binding(SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL="1")
         self.assertTrue(b.FRONT_SMALL)
+        self.assertTrue(b.small_front(5) and b.small_front(32) and not b.small_front(33))
+        b = _reload_binding(SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL=None)
+        self.assertFalse(b.FRONT_SMALL)  # default "2": above 16 rows only
+        self.assertTrue(not b.small_front(16) and b.small_front(17) and b.small_front(32) and not b.small_front(33))
+        b = _reload_binding(SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL="0")
+        self.assertFalse(any(b.small_front(r) for r in range(1, 65)))
+
+    def test_front_rows_switch(self):
+        self.assertEqual(_reload_binding(SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS=None).FRONT_MAX_ROWS, 32)
+        self.assertEqual(_reload_binding(SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS="16").FRONT_MAX_ROWS, 16)
 
 
 class Serves(unittest.TestCase):
