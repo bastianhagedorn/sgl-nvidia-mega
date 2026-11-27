@@ -1807,6 +1807,7 @@ class K31VerifyQ5(unittest.TestCase):
             "verify_spec.py",
             {"config_disable_reasons", "_disaggregation_reasons", "DCP_SIZES"},
             supported_query_width=verify_contract.supported_query_width,
+            SERVED_BLOCKS=verify_contract.SERVED_BLOCKS,
         )["config_disable_reasons"]
         r5 = types.SimpleNamespace(
             speculative_algorithm="DFLASH",
@@ -1848,6 +1849,8 @@ class K31VerifyQ5(unittest.TestCase):
                 ("DCP below TP", {"dcp_size": 4}, True),
                 ("prefill CP", {"enable_prefill_cp": True}, True),
                 ("Q4", {"speculative_num_draft_tokens": 4}, True),
+                ("Q6 TP8/DCP8", {"speculative_num_draft_tokens": 6}, False),
+                ("Q7", {"speculative_num_draft_tokens": 7}, True),
             ):
                 with self.subTest(name):
                     cfg = copy.copy(r5)
