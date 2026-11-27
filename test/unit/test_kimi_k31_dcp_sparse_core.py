@@ -88,22 +88,33 @@ class ValueGrid(unittest.TestCase):
             self.assertFalse(stock.pushed)
 
     def test_pushed_merge_rows_per_cta(self):
-        # (rows, R): the fewest of 2 / 4 / 8 rows per CTA leaving a sixth of 152 SMs free
-        for rows, per in (
-            (5, 2),
-            (8, 2),
-            (10, 2),
-            (16, 2),
-            (20, 2),
-            (32, 4),
-            (40, 4),
-            (64, 8),
-        ):
+        # TP8 + DCP8 (12 heads): every Q5 (5 x 1..12) and Q8 (8 x 1..8) verify width takes
+        # PUSHED_MERGE's (rows per CTA, early trigger); the grid follows from it
+        widths = {5 * b for b in range(1, 13)} | {8 * b for b in range(1, 9)}
+        self.assertEqual(set(mailbox.PUSHED_MERGE[12]), widths)
+        for rows in sorted(widths):
+            per, early = mailbox.PUSHED_MERGE[12][rows]
+            self.assertIn(per, (2, 4, 8), rows)
             value = mailbox.DcpSparseValue(12, 8, rows, 5, 128, sms=152, pushed=True)
-            self.assertEqual(value.rows_per_cta, per, rows)
+            self.assertEqual((value.rows_per_cta, value.early_trigger), (per, early))
             self.assertEqual(value.grid, (12, -(-rows // per), 1), rows)
-            self.assertLessEqual(12 * value.grid[1], 152 - 152 // 6)
+        for rows, per in ((20, 8), (40, 8), (32, 4), (16, 8), (5, 2)):
+            self.assertEqual(mailbox.PUSHED_MERGE[12][rows][0], per, rows)
+
+    def test_pushed_merge_fallback(self):
+        # widths and head counts without a table entry: merge_rows (the fewest of 2 / 4 / 8
+        # rows per CTA leaving a sixth of the SMs free), no early trigger
+        for heads, rows, per in ((12, 7, 2), (12, 12, 2), (6, 20, 2), (6, 64, 4)):
+            value = mailbox.DcpSparseValue(heads, 16, rows, 5, 128, sms=152, pushed=True)
+            self.assertEqual(value.rows_per_cta, per, (heads, rows))
+            self.assertFalse(value.early_trigger)
+            self.assertLessEqual(heads * value.grid[1], 152 - 152 // 6)
         self.assertEqual(mailbox.merge_rows(12, 512, 152), 16)
+
+    def test_stock_merge_keeps_16_rows(self):
+        for rows in (5, 20, 64):
+            stock = mailbox.DcpSparseValue(12, 8, rows, 5, 128, sms=152)
+            self.assertEqual((stock.rows_per_cta, stock.early_trigger), (16, False))
 
     def test_stock_grid_unchanged(self):
         # one wave of push-only CTAs, at least 4 chunks per thread (DcpValue's rule)
