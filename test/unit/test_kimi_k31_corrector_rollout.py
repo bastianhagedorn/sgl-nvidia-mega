@@ -490,6 +490,37 @@ class CorrectorRolloutKernelChoice(unittest.TestCase):
         self.assertFalse(off.local_query)
 
 
+class CorrectorRollout16Dispatch(unittest.TestCase):
+    """The 16-CTA rollout's selective dispatch: a static (slots, batch) table, clipped to
+    MAX_BS16; SGLANG_NVIDIA_MEGAKERNEL_ROLLOUT16 ("0", "all" or a table) overrides it."""
+
+    def setUp(self):
+        try:
+            from sgl_nvidia_mega.kimi_k31.sm103.draft import corrector_cluster
+        except ImportError as e:  # no CuTe DSL on this runner
+            self.skipTest(f"no rollout module: {e}")
+        self.cc = corrector_cluster
+
+    def test_the_static_table(self):
+        b = lambda k: self.cc.rollout16_batches(k, env={})
+        self.assertEqual(b(4), frozenset({1, 2}))
+        self.assertEqual(b(7), frozenset({1, 2, 3, 4}))
+        self.assertEqual(b(5), frozenset(self.cc.ROLLOUT16_BATCHES[5]))
+        self.assertEqual(b(3), frozenset())  # slot counts without an entry keep R4-F
+        for k, batches in self.cc.ROLLOUT16_BATCHES.items():
+            self.assertTrue(all(1 <= x <= self.cc.MAX_BS16 for x in batches), k)
+
+    def test_the_switch(self):
+        env = self.cc.ROLLOUT16_ENV
+        b = lambda k, v: self.cc.rollout16_batches(k, env={env: v})
+        self.assertEqual(b(7, "0"), frozenset())
+        self.assertEqual(b(4, "all"), frozenset(range(1, self.cc.MAX_BS16 + 1)))
+        self.assertEqual(b(5, "5:1-3,6;7:2"), frozenset({1, 2, 3, 6}))
+        self.assertEqual(b(7, "5:1-3,6;7:2"), frozenset({2}))
+        self.assertEqual(b(4, "5:1-3,6;7:2"), frozenset())
+        self.assertEqual(b(4, "4:1-9"), frozenset(range(1, self.cc.MAX_BS16 + 1)))  # clipped
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "the rollout kernels need CUDA")
 class CorrectorRolloutKernelParity(unittest.TestCase):
     """GPU: the latency-hidden rollout (R4-F, with and without the local cross query)
@@ -553,9 +584,9 @@ class CorrectorRolloutKernelParity(unittest.TestCase):
                         for value, ro in kernels.items():
                             out = torch.zeros(bs * slots, dtype=torch.int64, device=dev)
                             q = torch.zeros((bs, slots, pool), device=dev)
-                            shipped, ro.max_bs16 = ro.max_bs16, 0  # R4-F's own kernel
+                            shipped, ro.batches16 = ro.batches16, frozenset()  # R4-F's own kernel
                             ro.run(**inputs, out=out, q_out=q if sampled else None)
-                            ro.max_bs16 = shipped
+                            ro.batches16 = shipped
                             outs[value] = (out, q)
                         torch.cuda.synchronize()
                         for variant in ("r4f", "r4f+lq"):
@@ -573,7 +604,7 @@ class CorrectorRollout16Parity(unittest.TestCase):
     def test_tokens_equal_and_q_within_the_normalizer_order(self):
         from sglang.srt.speculative.domino_corrector import TransformerCorrector
 
-        from sgl_nvidia_mega.kimi_k31.sm103.draft.corrector_cluster import MAX_BS16, ClusterRollout
+        from sgl_nvidia_mega.kimi_k31.sm103.draft.corrector_cluster import MAX_BS16, ROLLOUT16_ENV, ClusterRollout
 
         torch.manual_seed(0)
         dev = torch.device("cuda")
@@ -588,12 +619,15 @@ class CorrectorRollout16Parity(unittest.TestCase):
         tokens = torch.randn((vocab, width), device=dev).to(torch.bfloat16)
         for slots in (4, 7):
             for sampled in (False, True):
-                ro = ClusterRollout(
-                    plan=corr._rollout_plan(slots), corrector=corr, embed_proj=proj,
-                    token_inputs=tokens, slots=slots, pool=pool, sampled=sampled,
-                )
+                with patch.dict(os.environ, {ROLLOUT16_ENV: "all"}):  # every batch <= MAX_BS16
+                    ro = ClusterRollout(
+                        plan=corr._rollout_plan(slots), corrector=corr, embed_proj=proj,
+                        token_inputs=tokens, slots=slots, pool=pool, sampled=sampled,
+                    )
                 self.assertEqual(ro.why16, [])
                 self.assertEqual(ro.max_bs16, MAX_BS16)
+                full = ro.batches16
+                self.assertEqual(full, frozenset(range(1, MAX_BS16 + 1)))
                 for bs in (1, 3, MAX_BS16, MAX_BS16 + 1):
                     with self.subTest(slots=slots, sampled=sampled, bs=bs):
                         h = torch.randn((bs, slots, hidden), device=dev).to(torch.bfloat16)
@@ -616,8 +650,8 @@ class CorrectorRollout16Parity(unittest.TestCase):
                             greedy=greedy if sampled else None,
                         )
                         outs = []
-                        for limit in (0, MAX_BS16):
-                            ro.max_bs16 = limit
+                        for limit in (frozenset(), full):
+                            ro.batches16 = limit
                             out = torch.zeros(bs * slots, dtype=torch.int64, device=dev)
                             q = torch.zeros((bs, slots, pool), device=dev)
                             ro.run(**inputs, out=out, q_out=q if sampled else None)
