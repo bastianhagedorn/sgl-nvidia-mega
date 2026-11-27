@@ -1909,26 +1909,33 @@ class K31VerifyQ5(unittest.TestCase):
             )
             self.assertEqual(tactic("mla", 24, 0, rows=2880), gb300["mla"][32])
 
-    def test_q5_breq3_to_8_run_four_ctas_per_kda_head(self):
+    def test_tp8_verify_schedules_are_the_measured_bitwise_ones(self):
         scope = _load(
             "sm103/k3/kda/verify.py",
             {"SM103_TP8_HEADS", "SM103_TP8_VERIFY", "verify_schedule"},
             torch=torch,
         )
-        schedule = scope["verify_schedule"]
+        schedule, table = scope["verify_schedule"], scope["SM103_TP8_VERIFY"]
         with (
             patch.dict("os.environ", clear=True),
             patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
         ):
-            for requests in range(3, 9):
-                with self.subTest(requests=requests):
-                    # Q5 takes Q8's TP8 schedule at Breq 3-8: 4 CTAs per head.
-                    self.assertEqual(
-                        schedule(requests, 5, 0, heads=12),
-                        schedule(requests, 8, 0, heads=12),
-                    )
-                    self.assertEqual(schedule(requests, 5, 0, heads=12)[3], 4)
-            # One and two requests keep the default 8 CTAs per head; other GPUs and TP16 too.
+            # Every TP8 entry runs 4 or 8 CTAs per head (bitwise vs the default 8; 2 are not).
+            for (requests, queries), entry in table.items():
+                with self.subTest(requests=requests, queries=queries):
+                    self.assertEqual(schedule(requests, queries, 0, heads=12), entry)
+                    self.assertIn(entry[3], (4, 8))
+                    self.assertIn(entry[1], (8, 16))
+                    self.assertEqual(entry[0], 0)  # ReplaySSM reads its checkpoint after the wait
+            # Q5 serves Breq 1-12, Q8 Breq 1-8: every multi-request width has a measured entry.
+            self.assertEqual({b for b, q in table if q == 5}, set(range(3, 13)))
+            self.assertEqual({b for b, q in table if q == 8}, set(range(2, 9)))
+            # The in-proj -> KdaSplit -> o-proj chain's picks where the R3-E table was not the fastest.
+            self.assertEqual(schedule(6, 5, 0, heads=12), (0, 8, 1, 4))
+            self.assertEqual(schedule(10, 5, 0, heads=12), (0, 8, 4, 4))
+            self.assertEqual(schedule(2, 8, 0, heads=12), (0, 16, 2, 8))
+            self.assertEqual(schedule(6, 8, 0, heads=12), (0, 8, 3, 4))
+            # One and two Q5 requests keep the default 8 CTAs per head; other GPUs and TP16 too.
             self.assertEqual(schedule(1, 5, 0, heads=12), (0, 8, 2, 8))
             self.assertEqual(schedule(2, 5, 0, heads=12), (0, 8, 2, 8))
             self.assertEqual(schedule(4, 5, 0, heads=6), (0, 8, 2, 8))

@@ -19,24 +19,26 @@ from .kernel import KdaSplit
 from .prepared import decode_conv_weight
 
 # GB300 (SM103) TP8 (12 heads per rank) verify schedules (early, lanes per state row, minimum CTAs per SM, CTAs per
-# head) by (requests, queries), from a TP8 sweep (cold L2, the KDA kernel gates): from Breq 2, 4 CTAs per head beat
-# the default 8 (Breq 4: 9.4 vs 14.7 us). Q5 Breq 3 (15 rows): the KDA layer 34.278 -> 31.189 us on GB300 TP8.
-# Q5 Breq 4-8 take Q8's schedules (in-proj GEMM -> verify, cold weights and state: Breq 4 26.5 -> 23.0 us, Breq 8
-# 34.4 -> 26.1 us; Q5 Breq 2 stays at 8, which is faster behind the GEMM). 4 CTAs per head are bitwise vs the
-# default 8 (output, conv window and every ReplaySSM record); 2 CTAs per head are not (the decays).
+# head) by (requests, queries). Set behind the verify layer's real neighbours: in-proj SplitKGemm -> KdaSplit -> o-proj
+# producer, PDL-chained, cold weights / state (one GB300, CUDA graph), us from the GEMM's end to the o-proj producer's
+# end, previous -> this table: Q5 Breq 6 15.0 -> 12.0, Breq 9 16.7 -> 16.0, Breq 10 19.1 -> 16.8, Breq 11 19.3 -> 16.9,
+# Breq 12 20.4 -> 19.4; Q8 Breq 2 11.7 -> 10.9, Breq 3 12.1 -> 11.5, Breq 6 19.7 -> 16.8. The other entries were already
+# the fastest there (Q5 Breq 2-4 and 7-8, Q8 Breq 4-5 and 7-8). Q5 Breq 2 keeps the default 8 CTAs per head. 4 and 8
+# CTAs per head, either lane count and any occupancy are bitwise vs the default (output, conv window and every ReplaySSM
+# record); 2 CTAs per head are not (the decays).
 SM103_TP8_HEADS = 12
 SM103_TP8_VERIFY: dict = {
     (3, 5): (0, 8, 2, 4),
     (4, 5): (0, 8, 2, 4),
     (5, 5): (0, 8, 2, 4),
-    (6, 5): (0, 8, 4, 4),
+    (6, 5): (0, 8, 1, 4),
     (7, 5): (0, 8, 3, 4),
     (8, 5): (0, 8, 3, 4),
-    # Q5 Breq 9-12 (45-60 rows; verify_contract serves Q5 up to 64 rows): Breq 8's schedule, not swept.
-    (9, 5): (0, 8, 3, 4),
-    (10, 5): (0, 8, 3, 4),
-    (11, 5): (0, 8, 3, 4),
-    (12, 5): (0, 8, 3, 4),
+    # Q5 Breq 9-12 (45-60 rows; verify_contract serves Q5 up to 64 rows): four CTAs per SM keep the grid in one wave.
+    (9, 5): (0, 16, 4, 4),
+    (10, 5): (0, 8, 4, 4),
+    (11, 5): (0, 8, 4, 4),
+    (12, 5): (0, 8, 4, 4),
     # Q6 (K5) Breq 3-10 (18-60 rows): the schedule Q5 and Q8 share at the same Breq (4 CTAs per head, bitwise
     # vs the default 8), not swept at Q6; Breq 2 (12 rows) keeps the default 8, as Q5 Breq 2 (10 rows).
     (3, 6): (0, 8, 2, 4),
@@ -47,11 +49,11 @@ SM103_TP8_VERIFY: dict = {
     (8, 6): (0, 8, 3, 4),
     (9, 6): (0, 8, 3, 4),
     (10, 6): (0, 8, 3, 4),
-    (2, 8): (0, 8, 2, 4),
-    (3, 8): (0, 8, 2, 4),
+    (2, 8): (0, 16, 2, 8),
+    (3, 8): (0, 16, 2, 8),
     (4, 8): (0, 8, 2, 4),
     (5, 8): (0, 8, 2, 4),
-    (6, 8): (0, 8, 4, 4),
+    (6, 8): (0, 8, 3, 4),
     (7, 8): (0, 8, 3, 4),
     (8, 8): (0, 8, 3, 4),
 }
