@@ -553,12 +553,83 @@ class CorrectorRolloutKernelParity(unittest.TestCase):
                         for value, ro in kernels.items():
                             out = torch.zeros(bs * slots, dtype=torch.int64, device=dev)
                             q = torch.zeros((bs, slots, pool), device=dev)
+                            shipped, ro.max_bs16 = ro.max_bs16, 0  # R4-F's own kernel
                             ro.run(**inputs, out=out, q_out=q if sampled else None)
+                            ro.max_bs16 = shipped
                             outs[value] = (out, q)
                         torch.cuda.synchronize()
                         for variant in ("r4f", "r4f+lq"):
                             self.assertTrue(torch.equal(outs["v5mk"][0], outs[variant][0]), variant)
                             self.assertTrue(torch.equal(outs["v5mk"][1], outs[variant][1]), variant)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "the rollout kernels need CUDA")
+class CorrectorRollout16Parity(unittest.TestCase):
+    """GPU: the 16-CTA rollout (batches of up to MAX_BS16 requests) proposes R4-F's tokens,
+    greedy and sampled (a partially filled window, a greedy request inside a sampled
+    batch), K4 and K7 block sizes; its q differs from R4-F's only by the pool softmax's
+    16-partial normalizer (declared: <= 1e-6 relative). A larger batch runs R4-F's kernel."""
+
+    def test_tokens_equal_and_q_within_the_normalizer_order(self):
+        from sglang.srt.speculative.domino_corrector import TransformerCorrector
+
+        from sgl_nvidia_mega.kimi_k31.sm103.draft.corrector_cluster import MAX_BS16, ClusterRollout
+
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        hidden, width, vocab, pool = 512, 256, 4096, 2048
+        corr = TransformerCorrector(
+            hidden, {"d_model": width, "heads": 4, "layers": 2, "context_window": 256}, 1e-5
+        ).to(dev, torch.bfloat16)
+        proj = nn.Sequential(
+            nn.Linear(hidden + width, 256, bias=False), nn.SiLU(),
+            nn.Linear(256, vocab, bias=False),
+        ).to(dev, torch.bfloat16)
+        tokens = torch.randn((vocab, width), device=dev).to(torch.bfloat16)
+        for slots in (4, 7):
+            for sampled in (False, True):
+                ro = ClusterRollout(
+                    plan=corr._rollout_plan(slots), corrector=corr, embed_proj=proj,
+                    token_inputs=tokens, slots=slots, pool=pool, sampled=sampled,
+                )
+                self.assertEqual(ro.why16, [])
+                self.assertEqual(ro.max_bs16, MAX_BS16)
+                for bs in (1, 3, MAX_BS16, MAX_BS16 + 1):
+                    with self.subTest(slots=slots, sampled=sampled, bs=bs):
+                        h = torch.randn((bs, slots, hidden), device=dev).to(torch.bfloat16)
+                        ctx = corr.project_context(
+                            torch.randn((bs, 256, hidden), device=dev).to(torch.bfloat16)
+                        ).contiguous()
+                        valid = torch.ones((bs, 256), dtype=torch.uint8, device=dev)
+                        valid[:, :37] = 0
+                        greedy = torch.zeros((bs,), dtype=torch.uint8, device=dev)
+                        greedy[-1] = 1
+                        inputs = dict(
+                            anchors=torch.randint(0, vocab, (bs,), device=dev),
+                            hidden_query=corr.input_hidden(h),
+                            hidden_part=nn.functional.linear(h.float(), proj[0].weight.float()[:, :hidden]),
+                            context=ctx, valid=valid,
+                            base=(torch.randn((bs, slots, pool), device=dev) * 2).to(torch.bfloat16),
+                            candidate_ids=torch.stack([torch.randperm(vocab, device=dev)[:pool] for _ in range(bs)]),
+                            noise=torch.empty((slots, bs, pool), device=dev).exponential_() if sampled else None,
+                            temperatures=torch.full((bs,), 0.7, device=dev) if sampled else None,
+                            greedy=greedy if sampled else None,
+                        )
+                        outs = []
+                        for limit in (0, MAX_BS16):
+                            ro.max_bs16 = limit
+                            out = torch.zeros(bs * slots, dtype=torch.int64, device=dev)
+                            q = torch.zeros((bs, slots, pool), device=dev)
+                            ro.run(**inputs, out=out, q_out=q if sampled else None)
+                            outs.append((out, q))
+                        torch.cuda.synchronize()
+                        (o8, q8), (o16, q16) = outs
+                        self.assertTrue(torch.equal(o8, o16))
+                        if bs > MAX_BS16:
+                            self.assertTrue(torch.equal(q8, q16))
+                        elif sampled:
+                            rel = ((q16 - q8).abs() / q8.abs().clamp_min(1e-30)).max().item()
+                            self.assertLessEqual(rel, 1e-6)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "the pool head's selects need CUDA")
