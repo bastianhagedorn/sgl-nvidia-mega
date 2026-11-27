@@ -25,6 +25,10 @@ FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
 # within-job A/B vs v11mk) the front gains 0.06-0.13 ms per step at 5-16 rows, is neutral at 20-32 and costs 0.14-0.22 ms
 # at 40-64 rows (there it runs 18 us beside the MLA query, against 10 us alone). Development A/B knob.
 FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "16"))
+# "1": the folded front runs as SmallIndexFront (sm103/dsa/index_front_s: 64 CTAs, wq_b streamed through a cp.async
+# ring) at <= 32 rows instead of FusedIndexFront's 256 CTAs (development A/B switch; off: on GB300 beside the real
+# MailboxMlaQuery it is not faster, 13.6 vs 13.0 us at 5 rows, and slower alone, 7.7 vs 6.1 us).
+FRONT_SMALL = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL", "0") == "1"
 # The sparse verify's index score as the MK IndexerScore (sm103/dsa/index_score: one PDL kernel launched behind the
 # index query on its stream, staging the settled index-K pages before its wait) instead of DeepGEMM's
 # fp8_paged_mqa_logits, for verify widths up to INDEX_SCORE_ROWS with <= 8 rows per request. Off by default: on GB300
@@ -32,6 +36,10 @@ FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS",
 # 5.3 us alone, +9.7 vs +5.8 us behind the front; legacy mma.sync vs DeepGEMM's tcgen05, and the front's CTAs hold
 # the SMs its pre-wait staging needs). SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE=1 turns it on (development A/B switch).
 INDEX_SCORE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE", "0") == "1"
+# "2": the tcgen05 IndexerScore (sm103/dsa/index_score_tc: DeepGEMM's FP8 paged MQA logits bit for bit, one Q block
+# per request, PDL with the settled index-K pages staged before its wait) for verify widths up to INDEX_SCORE_ROWS with
+# 1-8 rows per request (development A/B switch).
+INDEX_SCORE_TC = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE", "0") == "2"
 INDEX_SCORE_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE_ROWS", "64"))
 
 
