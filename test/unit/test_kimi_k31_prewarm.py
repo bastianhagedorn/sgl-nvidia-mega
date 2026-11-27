@@ -17,6 +17,7 @@ from test_kimi_k31_round_levers import K31DFlashRoundLevers  # noqa: E402
 
 # One sampled round past the verify (R5-B early store: right after the accept).
 ROUND = [
+    "ranks_in_step",
     "aux_project",
     "is_deferred_shard",
     "gather",
@@ -56,6 +57,9 @@ class K31DFlashPrewarm(K31DFlashRoundLevers):
             mocked.start()
             self.addCleanup(mocked.stop)
         self.infos = []
+        step = patch.object(self.rt, "_ranks_in_step", lambda device: log("ranks_in_step"))
+        step.start()
+        self.addCleanup(step.stop)
 
     def _sampling_info(self, bs):
         self.infos.append(bs)
@@ -213,3 +217,41 @@ class K31DFlashPrewarm(K31DFlashRoundLevers):
         self.assertEqual(asked, [([0, 0], 2 * self.BLOCK, self.BLOCK), ([0], self.BLOCK, self.BLOCK)])
         for store in self.stored:
             self.assertEqual(store["ring_cache_loc"].dtype, torch.int32)
+
+    def test_the_ranks_meet_before_each_rounds_broadcast(self):
+        """No verify runs here: each round's rank sync precedes its rank-0 broadcast, so
+        rank 0 cannot publish a round another rank has not reached."""
+        runtime = self._runtime()
+        del self.calls[:]
+        self._prewarm(runtime, max_bs=3)
+        steps = [i for i, c in enumerate(self.calls) if c == "ranks_in_step"]
+        bcasts = [i for i, c in enumerate(self.calls) if c == "rank0_broadcast"]
+        self.assertEqual(len(steps), 3)
+        self.assertEqual(len(bcasts), 3)
+        for k in range(3):
+            self.assertLess(steps[k], bcasts[k])
+            if k:
+                self.assertLess(bcasts[k - 1], steps[k])
+
+
+class RanksInStep(K31DFlashRoundLevers):
+    """_ranks_in_step: one TP all-reduce on the group's device group; none at TP 1."""
+
+    vars().update(
+        {name: None for name in dir(K31DFlashRoundLevers) if name.startswith("test_")}
+    )
+
+    def test_an_all_reduce_on_the_tp_device_group(self):
+        done = []
+        for size in (1, 8):
+            group = types.SimpleNamespace(world_size=size, device_group=f"tp{size}")
+            with patch.object(
+                self.rt, "get_parallel", lambda: types.SimpleNamespace(tp_group=group)
+            ), patch.object(
+                torch.distributed,
+                "all_reduce",
+                lambda t, group=None: done.append((tuple(t.shape), group)),
+            ):
+                self.rt._ranks_in_step("cpu")
+        self.assertEqual(done, [((1,), "tp8")])
+
