@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+"""Kimi K3.1 routed experts' in-kernel next-weights L2 prefetch (``ahead``, CPU only):
+the TP8 rows that take it run the incremental ``stream`` producer (the only producer
+that issues the table), the A/B switch overrides the table, and the (address, bytes)
+ranges are the weights' spans in order, capped and 16-byte aligned, as vLLM's
+``EXPERTS_AHEAD`` builds them."""
+
+from __future__ import annotations
+
+import os
+import unittest
+from unittest import mock
+
+import torch
+
+from sgl_nvidia_mega.kimi_k31.sm103.k3.moe import experts_runtime, prepared
+from sgl_nvidia_mega.kimi_k31.sm103.k3.moe.experts import PREFETCH_ROWS, ExpertsKernel
+
+
+class ExpertsAheadTest(unittest.TestCase):
+    def test_table_rows_run_the_stream_producer(self):
+        caps = prepared.ahead_caps(8)
+        self.assertTrue(caps)
+        for rows, cap in caps.items():
+            with self.subTest(rows=rows):
+                self.assertTrue(experts_runtime.streamed(rows))
+                self.assertEqual(experts_runtime.claimed_pairs(8, rows, True), 0)
+                self.assertGreater(cap, 0)
+                capacity = 1 << (rows - 1).bit_length()
+                walk = experts_runtime.static(rows), experts_runtime.dynamic(rows)
+                kernel = ExpertsKernel(
+                    8, capacity, 896, 136, True, True, static=walk[0],
+                    dynamic=walk[1], prefetch=True,
+                )  # fmt: skip
+                self.assertTrue(kernel.prefetch and kernel.streamed)
+        self.assertEqual(prepared.ahead_caps(16), {})
+
+    def test_claimed_engine_refuses_the_table(self):
+        with self.assertRaises(AssertionError):
+            ExpertsKernel(8, 16, 896, 152, True, claimed=2, prefetch=True)
+
+    def test_switch_overrides_the_tp8_table(self):
+        with mock.patch.dict(os.environ, {prepared.AHEAD_SPEC: ""}):
+            self.assertEqual(prepared.ahead_caps(8), {})
+        with mock.patch.dict(os.environ, {prepared.AHEAD_SPEC: "5-6:8,8:32"}):
+            self.assertEqual(prepared.ahead_caps(8), {5: 8, 6: 8, 8: 32})
+        with mock.patch.dict(os.environ, {prepared.AHEAD_SPEC: "5-6:8"}):
+            self.assertEqual(prepared.ahead_caps(16), {})
+
+    def test_ranges_are_capped_spans_in_order(self):
+        up = torch.empty((896, 3584), dtype=torch.bfloat16)
+        projection = torch.empty((3840, 7168), dtype=torch.bfloat16)
+        ranges = prepared.weight_ranges((up,))
+        self.assertEqual(ranges, [(up.data_ptr(), 896 * 3584 * 2)])
+        capped = prepared.weight_ranges((projection,), 16 * 1024**2)
+        self.assertEqual(capped, [(projection.data_ptr(), 16 * 1024**2)])
+        both = prepared.weight_ranges((up, projection), 7 * 1024**2)
+        self.assertEqual(both[0], (up.data_ptr(), 896 * 3584 * 2))
+        self.assertEqual(sum(n for _, n in both), 7 * 1024**2)
+        self.assertTrue(all(n % 16 == 0 for _, n in both))
+        self.assertLessEqual(len(ranges + capped), PREFETCH_ROWS)
+
+
+if __name__ == "__main__":
+    unittest.main()
