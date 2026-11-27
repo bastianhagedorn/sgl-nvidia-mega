@@ -1153,12 +1153,13 @@ MAX_BS16 = 7
 # rollout runs; every other pair keeps R4-F's kernel. The kernel saves ~100 us (K7) /
 # ~57 us (K4) per round at every batch in isolation, but in serving the step gain is not
 # uniform: decode-only A/B vs v12mk-r2 (golden AL, b4a953f1) K7 b1 -0.054, b2 -0.149,
-# b4 -0.054 ms; K4 b1 -0.063, b2 -0.036, b4 +0.059 ms. K5 (5 slots) from the v13mk
-# screening A/B (69befac4). Static and keyed only on the slot count and the graph's batch
-# size: deterministic, the same on every rank, and fixed at capture.
+# b4 -0.054 ms; K4 b1 -0.063, b2 -0.036, b4 +0.059 ms. K5 (5 slots) from the v13mk 2 x 2
+# screening A/B (69befac4, golden AL, 2 lanes): b1 -0.017, b2 -0.060, b3 +0.039, b4 -0.112 ms.
+# Static and keyed only on the slot count and the graph's batch size: deterministic, the
+# same on every rank, and fixed at capture.
 ROLLOUT16_BATCHES = {
     4: (1, 2),
-    5: (1, 2, 3, 4),
+    5: (1, 2, 4),
     7: (1, 2, 3, 4),
 }
 # A/B switch: "0" R4-F everywhere, "all" the 16-CTA kernel at every batch <= MAX_BS16

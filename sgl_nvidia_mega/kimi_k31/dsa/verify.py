@@ -1120,9 +1120,11 @@ class BuiltSparseVerify(BuiltK31Verify):
             c.active.fused_index for c in self.sparse_cores.values()
         )
         if front and key not in self._fused_logged:  # engagement tag for A/B runs
+            kinds = sorted({type(c.active.index_projection).__name__ for c in self.sparse_cores.values() if c.active.front})
             logger.info(
-                "NVIDIA megakernel: sparse verify index front FusedIndexFront (folded wk/weights_proj "
+                "NVIDIA megakernel: sparse verify index front %s (folded wk/weights_proj "
                 "projection, in-kernel index-K LayerNorm + FP8 store) Breq=%d Q=%d",
+                "/".join(kinds),
                 *key,
             )
             self._fused_logged.add(key)
