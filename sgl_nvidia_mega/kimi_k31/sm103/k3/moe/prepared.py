@@ -73,18 +73,16 @@ _ORDER_LOGGED = []
 # layer's attention projection (read after the tail and AttnRes). Each CTA's producer
 # issues its share once its last weight stage is issued, in the experts' drain where HBM
 # is idle; no side stream or extra launch. L2 only: bitwise. The incremental producer
-# only (TP8 4-8 rows: verify b1 at K3-K7); claimed batches ignore it.
-EXPERTS_AHEAD = {8: "4-8:16", 16: ""}
-# A/B switch (to be removed before merge): the TP8 spec ("" = off), e.g. "5-6:16,8:8".
-AHEAD_SPEC = "SGLANG_NVIDIA_MEGAKERNEL_EXPERTS_AHEAD"
+# only (TP8 4-8 rows); claimed batches ignore it. Static: only the verify widths where
+# the serving A/B measured a gain take it, 16 MiB each (8 rows = K7 b1: -0.167 ms;
+# 6 rows = K5 b1). Other widths, TP16 included, run the experts without it.
+EXPERTS_AHEAD = {8: "6:16,8:16", 16: ""}
 _AHEAD_LOGGED = []
 
 
 def ahead_caps(tp):
     """Rows -> MiB cap of the experts' in-kernel next-weights prefetch."""
     spec = EXPERTS_AHEAD.get(tp, "")
-    if tp == 8 and AHEAD_SPEC in os.environ:
-        spec = os.environ[AHEAD_SPEC]
     return {b: cap for b, cap in batch_table(spec).items() if cap > 0}
 
 

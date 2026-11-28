@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Kimi K3.1 routed experts' in-kernel next-weights L2 prefetch (``ahead``, CPU only):
 the TP8 rows that take it run the incremental ``stream`` producer (the only producer
-that issues the table), the A/B switch overrides the table, and the (address, bytes)
-ranges are the weights' spans in order, capped and 16-byte aligned, as vLLM's
+that issues the table), the table is static (no environment switch), and the (address,
+bytes) ranges are the weights' spans in order, capped and 16-byte aligned, as vLLM's
 ``EXPERTS_AHEAD`` builds them."""
 
 from __future__ import annotations
@@ -40,13 +40,14 @@ class ExpertsAheadTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             ExpertsKernel(8, 16, 896, 152, True, claimed=2, prefetch=True)
 
-    def test_switch_overrides_the_tp8_table(self):
-        with mock.patch.dict(os.environ, {prepared.AHEAD_SPEC: ""}):
-            self.assertEqual(prepared.ahead_caps(8), {})
-        with mock.patch.dict(os.environ, {prepared.AHEAD_SPEC: "5-6:8,8:32"}):
-            self.assertEqual(prepared.ahead_caps(8), {5: 8, 6: 8, 8: 32})
-        with mock.patch.dict(os.environ, {prepared.AHEAD_SPEC: "5-6:8"}):
-            self.assertEqual(prepared.ahead_caps(16), {})
+    def test_static_table(self):
+        self.assertEqual(prepared.ahead_caps(8), {6: 16, 8: 16})
+        self.assertEqual(prepared.ahead_caps(16), {})
+        self.assertFalse(hasattr(prepared, "AHEAD_SPEC"))
+        # The removed development switch no longer changes the table.
+        env = {"SGLANG_NVIDIA_MEGAKERNEL_EXPERTS_AHEAD": "4-8:32"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(prepared.ahead_caps(8), {6: 16, 8: 16})
 
     def test_ranges_are_capped_spans_in_order(self):
         up = torch.empty((896, 3584), dtype=torch.bfloat16)
