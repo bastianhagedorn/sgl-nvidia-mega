@@ -504,7 +504,8 @@ class CorrectorRollout16Dispatch(unittest.TestCase):
     def test_the_static_table(self):
         b = lambda k: self.cc.rollout16_batches(k, env={})
         self.assertEqual(b(4), frozenset({1, 2}))
-        self.assertEqual(b(7), frozenset({1, 2, 3, 4}))
+        self.assertEqual(b(7), frozenset(range(1, 8)))
+        self.assertEqual(b(5), frozenset(range(1, 8)))  # every one-wave batch
         self.assertEqual(b(5), frozenset(self.cc.ROLLOUT16_BATCHES[5]))
         self.assertEqual(b(3), frozenset())  # slot counts without an entry keep R4-F
         for k, batches in self.cc.ROLLOUT16_BATCHES.items():
