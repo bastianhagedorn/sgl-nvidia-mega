@@ -79,7 +79,9 @@ SGLANG_MIRRORS = {
     # pools before writes and passes the native pool indices unchanged.
     # sgl-project/sglang#39595 passes the FlyDSL kernel's prefill_metadata to the
     # extend kernel (None for others); the slot serves only the Triton kernel.
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "590ab7ea97205370",
+    # sgl-project/sglang#44195 takes the FP32 track snapshot only in batch-invariant
+    # mode, which refuses the trtllm_mha attention this spec requires.
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "f63f14df0f27935b",
     "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
 }
 
