@@ -389,7 +389,13 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         runtime = self.rt.K31DFlashRuntime(self._binding(), self.target)
         log = self.calls.append
         runtime.draft_sampler(lm_head="lm_head")
-        runtime._kda._megakernel_kda_commit = lambda **kw: log("kda_commit") or True
+        def kda_commit(**kw):
+            # The commit launch writes the round's lengths (base + commit).
+            kw["new_lens"].copy_(kw["base_lens"] + kw["commit_lens"].to(torch.int64))
+            log("kda_commit")
+            return True
+
+        runtime._kda._megakernel_kda_commit = kda_commit
         runtime._aux._append_target_hidden_megakernel = lambda **kw: log("draft_aux")
         return runtime
 
@@ -1578,15 +1584,25 @@ class K31KdaCommitInputs(unittest.TestCase):
                     ),
                     patch.object(commit, "mamba_track_grid", lambda page: 256),
                 ):
+                    new_lens = torch.empty(2, dtype=torch.int64)
                     used = kda._megakernel_kda_commit(
-                        batch=batch, seq_lens_pre_verify=prefix, commit_lens=commit_lens
+                        batch=batch,
+                        seq_lens_pre_verify=prefix,
+                        commit_lens=commit_lens,
+                        base_lens=prefix,
+                        new_lens=new_lens,
                     )
                 self.assertTrue(used)
                 (kw,) = seen
                 self.assertEqual(kw["slots"].data_ptr(), working.data_ptr())
                 self.assertIs(kw["commit_lens"], commit_lens)
                 self.assertIs(kw["prefix_lens"], prefix)
-                self.assertEqual(kw["track_slots"].dtype, torch.int32)
+                self.assertIs(kw["base_lens"], prefix)
+                self.assertIs(kw["new_lens"], new_lens)
+                # The forward's int64 track slots pass as they are (no cast launch).
+                self.assertEqual(kw["track_slots"].dtype, torch.int64)
+                if track is not None:
+                    self.assertEqual(kw["track_slots"].data_ptr(), track.data_ptr())
                 want = [-1, -1] if track is None else [4, -1]
                 self.assertEqual(kw["track_slots"].tolist(), want)
                 self.assertEqual((kw["window"], kw["conv"]), ("window", "conv"))

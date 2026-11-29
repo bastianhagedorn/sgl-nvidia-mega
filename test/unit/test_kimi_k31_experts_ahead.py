@@ -55,13 +55,13 @@ class ExpertsAheadTest(unittest.TestCase):
             ExpertsKernel(8, 2, 896, 136, True, stream=False, prefetch=True)
 
     def test_static_table(self):
-        self.assertEqual(prepared.ahead_caps(8), {6: 16, 8: 16, 12: 16, 16: 16})
+        self.assertEqual(prepared.ahead_caps(8), {6: 16, 8: 16, 12: 16, 16: 16, 18: 16, 24: 16, 30: 16})
         self.assertEqual(prepared.ahead_caps(16), {})
         self.assertFalse(hasattr(prepared, "AHEAD_SPEC"))
         # The removed development switch no longer changes the table.
         env = {"SGLANG_NVIDIA_MEGAKERNEL_EXPERTS_AHEAD": "4-8:32"}
         with mock.patch.dict(os.environ, env):
-            self.assertEqual(prepared.ahead_caps(8), {6: 16, 8: 16, 12: 16, 16: 16})
+            self.assertEqual(prepared.ahead_caps(8), {6: 16, 8: 16, 12: 16, 16: 16, 18: 16, 24: 16, 30: 16})
 
     def test_ranges_are_capped_spans_in_order(self):
         up = torch.empty((896, 3584), dtype=torch.bfloat16)

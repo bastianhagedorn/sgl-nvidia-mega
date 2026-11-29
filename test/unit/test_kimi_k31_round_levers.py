@@ -82,7 +82,7 @@ class K31DFlashRoundLevers(K31DFlashRuntimeCorrectorDraft):
     def test_the_levers_default_on_and_are_logged(self):
         with self.assertLogs(self.rt.logger, "INFO") as logs:
             runtime = self._runtime()
-        self.assertEqual(runtime._levers, {"R4C": True, "R4D": True})
+        self.assertEqual(runtime._levers, {"R4C": True, "R4D": True, "L4": True})
         self.assertIsNotNone(runtime._aux_project)
         # no plan stream on a CPU device
         self.assertIsNone(runtime._plan_stream)
@@ -90,12 +90,13 @@ class K31DFlashRoundLevers(K31DFlashRuntimeCorrectorDraft):
         self.assertIn("R4C aux split around the accept=True", line)
 
     def test_a_sampled_round_projects_beside_the_accept_and_stores_after_it(self):
-        """R4-C: the projection right after the verify, SGLang's sampled accept (which
-        reads the gathered, adjusted logits), the broadcast and the commit, then the
-        store of the committed rows with the corrector's window computed in SGLang's
+        """R4-C: the projection right after the verify (L4 off), SGLang's sampled accept
+        (which reads the gathered, adjusted logits), the broadcast and the commit, then
+        the store of the committed rows with the corrector's window computed in SGLang's
         graph. (R5-B off: v11mk's order.)"""
         os.environ["SGLANG_NVIDIA_MEGAKERNEL_R5B"] = "0"
         self.addCleanup(os.environ.pop, "SGLANG_NVIDIA_MEGAKERNEL_R5B", None)
+        self._levers(L4=False)
         runtime = self._runtime()
         del self.calls[:]
         batch = self._batch(need_top_p_sampling=True)
@@ -140,8 +141,25 @@ class K31DFlashRoundLevers(K31DFlashRuntimeCorrectorDraft):
         self.assertEqual(out["side_stream_done"], "aux event")
         self.assertEqual([t.tolist() for t in published], [[11]])
 
+    def test_l4_projects_once_the_sampling_kernel_is_queued(self):
+        """L4 (default): the same projection, launched after SGLang's sampled accept
+        and before the broadcast; nothing else in the round moves."""
+        os.environ["SGLANG_NVIDIA_MEGAKERNEL_R5B"] = "0"
+        self.addCleanup(os.environ.pop, "SGLANG_NVIDIA_MEGAKERNEL_R5B", None)
+        runtime = self._runtime()
+        del self.calls[:]
+        out, published = self._round(runtime, self._batch(need_top_p_sampling=True))
+        order = [c for c in self.calls if isinstance(c, str)]
+        i = order.index("aux_project")
+        self.assertEqual(order[i - 1 : i + 2], ["sglang_sampled_accept", "aux_project", "rank0_broadcast"])
+        self.assertEqual(order.count("aux_project"), 1)
+        self.assertLess(order.index("aux_project"), order.index("aux_store"))
+        (proj,) = self.projected
+        self.assertEqual(tuple(proj["target_hidden"].shape), (self.BLOCK, 4))
+        self.assertEqual(out["side_stream_done"], "aux event")
+
     def test_switched_off_each_lever_leaves_the_v5mk_round(self):
-        self._levers(R4C=False, R4D=False)
+        self._levers(R4C=False, R4D=False, L4=False)
         runtime = self._runtime()
         self.assertIsNone(runtime._aux_project)
         del self.calls[:]

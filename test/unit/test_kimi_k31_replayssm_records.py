@@ -144,8 +144,10 @@ def commit_tensors(record=torch.float32, *, layers=2, slots=4, requests=2, ring=
         slots=torch.tensor([1, 2], dtype=torch.int32),
         commit_lens=torch.tensor([3, 8], dtype=torch.int32),
         prefix_lens=torch.tensor([100, 7], dtype=torch.int64),
-        track_slots=torch.tensor([-1, -1], dtype=torch.int32),
+        track_slots=torch.tensor([-1, -1], dtype=torch.int64),
         track_interval=256,
+        base_lens=torch.tensor([100, 7], dtype=torch.int64),
+        new_lens=torch.zeros(2, dtype=torch.int64),
     )
 
 
@@ -393,8 +395,10 @@ class KernelRecordsCuda(unittest.TestCase):
         t["commit_lens"] = torch.tensor([5, 8, 3], dtype=torch.int32, device="cuda")
         # Request 0 crosses a track interval of 64 at its step 2 (61 + 3 = 64): track slot 5.
         t["prefix_lens"] = torch.tensor([61, 9, 0], dtype=torch.int64, device="cuda")
-        t["track_slots"] = torch.tensor([5, -1, -1], dtype=torch.int32, device="cuda")
+        t["track_slots"] = torch.tensor([5, -1, -1], dtype=torch.int64, device="cuda")
         t["track_interval"] = 64
+        t["base_lens"] = t["prefix_lens"].clone()
+        t["new_lens"] = torch.full((3,), -7, dtype=torch.int64, device="cuda")
         return t
 
     def test_commit_matches_triton_fold(self):
@@ -428,6 +432,9 @@ class KernelRecordsCuda(unittest.TestCase):
             torch.cuda.synchronize()
             self.assertTrue(torch.equal(mk["temporal"], ref["temporal"]), record)
             self.assertTrue(torch.equal(mk["conv"], ref["conv"]), record)
+            # The round's committed lengths, as its eager cast and add made them.
+            want = ref["base_lens"] + ref["commit_lens"].to(torch.int64)
+            self.assertTrue(torch.equal(mk["new_lens"], want), record)
 
 
 if __name__ == "__main__":

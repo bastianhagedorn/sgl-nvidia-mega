@@ -306,7 +306,9 @@ logger = logging.getLogger(__name__)
 #   R4C: SGLang's aux append split around the accept (projection beside the accept).
 #   R4D: the verify's (and the draft's) forward metadata planned on a plan stream
 #        beside the round's earlier phases, instead of eagerly between them.
-ROUND_LEVERS = ("R4C", "R4D")
+#   L4:  the split aux's projection launched right after the accept's sampling kernel
+#        instead of right after the verify (see _round).
+ROUND_LEVERS = ("R4C", "R4D", "L4")
 # R5-B (round 5): "store" (SGLang's fused aux store kernel, dflash_fused_aux_store.py)
 # and "early" (this runtime: the split aux store launched right after the accept,
 # beside the KDA commit, instead of after it). "1" = both, "0" = v11mk's round; one
@@ -938,10 +940,29 @@ class K31DFlashRuntime:
         target_out, seq_lens_pre_verify = self._verify(batch, block, planned_verify)
         logits_output = target_out.logits_output
         # The aux's projection on its side stream, beside the accept and the commit.
-        aux_split = self._project_aux(block, logits_output, bs=bs)
-        _, commit_lens, bonus, out_tokens, new_seq_lens = self._accept(
-            batch, block, logits_output, sampling_info, selector_sample, bs=bs
+        # L4: launched once the accept's sampling kernel is queued, so the side stream
+        # starts it when that kernel ends: its context GEMM (77 MB, one cuBLAS split-K
+        # kernel whose CTAs take a whole SM's registers) no longer shares the GPU with
+        # the top-p kernel (95 us beside it at K5 b1, 20 us alone), and the chain ends
+        # before the commit. Same graph, same inputs: the same bits.
+        projected = []
+        launch_aux = lambda: projected.append(
+            self._project_aux(block, logits_output, bs=bs)
         )
+        if not self._levers["L4"]:
+            launch_aux()
+        _, commit_lens, bonus, out_tokens, new_seq_lens = self._accept(
+            batch,
+            block,
+            logits_output,
+            sampling_info,
+            selector_sample,
+            bs=bs,
+            after_sample=None if projected else launch_aux,
+        )
+        if not projected:
+            launch_aux()
+        aux_split = projected[0]
         aux_done = None
         early = aux_split and "early" in self._r5b
         if early:
@@ -1313,11 +1334,22 @@ class K31DFlashRuntime:
         return verify_forward_batch, seq_lens_pre_verify
 
     def _accept(
-        self, batch, block, logits_output, sampling_info, selector_sample, *, bs
+        self,
+        batch,
+        block,
+        logits_output,
+        sampling_info,
+        selector_sample,
+        *,
+        bs,
+        after_sample=None,
     ) -> tuple:
         """(accept_len, commit_lens, bonus, out_tokens, new_seq_lens or None) from the
         verify's logits: the kept vocab shard, or the gathered logits of a greedy batch
-        when the plain deferral is refused or of SGLang's sampled accept."""
+        when the plain deferral is refused or of SGLang's sampled accept.
+        ``after_sample``: called once the sampling kernel (argmax, top-p accept or the
+        megakernel's sampled accept) is queued, before the broadcast and bookkeeping."""
+        after_sample = after_sample or (lambda: None)
         draft_tokens, prefix_lens = block.draft_tokens, block.prefix_lens
         shard = logits_output.next_token_logits
         target_lp = self._target_logits_processor
@@ -1328,6 +1360,7 @@ class K31DFlashRuntime:
             if deferred:
                 target_predict = target_lp.deferred_argmax(shard)
                 logits_output.next_token_logits = None
+                after_sample()
             else:
                 # SGLang's round adjusts gathered logits before its greedy argmax
                 # (its shared verify stage; no grammar mask: _unserved).
@@ -1340,6 +1373,7 @@ class K31DFlashRuntime:
                         has_custom_logit_processor=sampling_info.has_custom_logit_processor,
                     )
                 target_predict = torch.argmax(shard, dim=-1)
+                after_sample()
             return self._accept_block(
                 candidates=draft_tokens,
                 next_token_logits=logits_output.next_token_logits,
@@ -1371,6 +1405,7 @@ class K31DFlashRuntime:
                 candidate_ids=selector_candidate_ids,
                 q_rows=selector_q_rows,
             )
+            after_sample()
             logits = None
         else:
             # SGLang's (top-k/top-p, block verification) on the gathered logits, as its
@@ -1414,6 +1449,7 @@ class K31DFlashRuntime:
                     sampling_info=sampling_info,
                     draft_input=block.draft_input,
                 )
+            after_sample()
             # Rank 0's decision on every rank (in place), one multicast hop.
             if self._broadcast is not None and committed is None:
                 self._broadcast(accept_len, bonus)
@@ -1442,29 +1478,47 @@ class K31DFlashRuntime:
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
 
     def _commit(self, batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens):
-        """The recurrent-state commit of the accepted steps; returns the new lengths."""
+        """The recurrent-state commit of the accepted steps; returns the new lengths.
+        The megakernel commit writes them (prefix + commit, int64) in its own launch
+        instead of a cast and an add before it."""
         prefix_lens = block.prefix_lens
-        if new_seq_lens is None:
-            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
-        if not self._recurrent_commit:
+        if not (self._recurrent_commit and self._kda_on_megakernel):
+            if new_seq_lens is None:
+                new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+            if self._recurrent_commit:
+                self._commit_state(
+                    batch=batch,
+                    seq_lens_pre_verify=seq_lens_pre_verify,
+                    seq_lens_post_verify=new_seq_lens,
+                    commit_lens=commit_lens,
+                )
             return new_seq_lens
-        self._commit_state(
+        fused = new_seq_lens is None and prefix_lens.dtype == torch.int64
+        if new_seq_lens is None and not fused:
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        # Simulated acceptance may have set the lengths: the launch's go to a scratch.
+        lens = torch.empty_like(prefix_lens, dtype=torch.int64)
+        self._commit_on_megakernel(
             batch=batch,
             seq_lens_pre_verify=seq_lens_pre_verify,
-            seq_lens_post_verify=new_seq_lens,
             commit_lens=commit_lens,
+            base_lens=prefix_lens.to(torch.int64),
+            new_lens=lens,
         )
-        return new_seq_lens
+        return lens if fused else new_seq_lens
 
     def _commit_on_megakernel(
-        self, *, batch, seq_lens_pre_verify, seq_lens_post_verify, commit_lens
+        self, *, batch, seq_lens_pre_verify, commit_lens, base_lens, new_lens
     ) -> None:
-        """The KDA commit, as SGLang's update_target_mamba_state_after_verify."""
+        """The KDA commit, as SGLang's update_target_mamba_state_after_verify; its launch
+        also writes ``new_lens`` = ``base_lens`` + ``commit_lens``."""
         _require(
             self._kda._megakernel_kda_commit(
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 commit_lens=commit_lens,
+                base_lens=base_lens,
+                new_lens=new_lens,
             ),
             "the KDA commit declined the target's recurrent state",
         )
