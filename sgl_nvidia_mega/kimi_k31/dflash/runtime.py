@@ -78,6 +78,13 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import adjusts_logits
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+
+try:  # an SGLang with the one-launch draft block prep (L2; SGLANG_OPTIONAL_READS)
+    from sglang.kernels.ops.speculative.dflash_block_prep import (
+        prepare_dflash_draft_block_embed,
+    )
+except ImportError:  # pragma: no cover
+    prepare_dflash_draft_block_embed = None
 from sglang.srt.speculative.dflash_utils import apply_dflash_simulated_acceptance
 from sglang.srt.speculative.dflash_worker_v2 import (
     _commit_accept,
@@ -209,7 +216,12 @@ SGLANG_READS = {
 # R4-D: an SGLang that keeps a draft runner's graph inputs private where the runtime
 # plans the verify beside the draft graph marks the runner (its process-wide input
 # pool shares them with the target's same-width verify inputs otherwise).
+# L2: the draft block's inputs, an unpaged ring's locs and its noise embedding in one launch, where SGLang has
+# the op and the peer-gather embedding table (_fused_block_prep falls back to the separate ops otherwise).
 SGLANG_OPTIONAL_READS = {
+    "kernels/ops/speculative/dflash_block_prep.py": ("prepare_dflash_draft_block_embed",),
+    "srt/layers/peer_embedding.py": ("_peer_gather",),
+    "srt/speculative/dflash_draft_ring.py": ("paged", "rows_per_req", "dcp_size"),
     "srt/speculative/dflash_draft_window_ring.py": ("fill_new_requests", "block_locs"),
     "srt/model_executor/runner/decode_cuda_graph_runner*.py": (
         '"private_graph_inputs"',
@@ -458,6 +470,8 @@ class K31DFlashRuntime:
         # SGLang sets a batch's decode-graph flag only under MLP sync.
         self._mlp_sync = require_mlp_sync()
         self._embed_module = None
+        # (the peer table or None,) once _fused_block_prep decided; None before
+        self._block_prep = None
         self._block_bufs = None
         draft_built = built_megakernel(self.draft_model)
         # A layer chain that serves the draft graph's forward but offers no head or aux
@@ -976,20 +990,40 @@ class K31DFlashRuntime:
             self._block_buffers(bs)
         )
         prefix_lens = batch.seq_lens
-        _prepare_dflash_draft_block_unchecked(
-            bonus_tokens=draft_input.bonus_tokens.view(-1),
-            prefix_lens=prefix_lens.view(-1),
-            req_pool_indices=batch.req_pool_indices.view(-1),
-            req_to_token=target_runner.req_to_token_pool.req_to_token,
-            block_ids_out=block_ids,
-            positions_out=positions_2d,
-            cache_loc_out=verify_out_cache_loc_2d,
-            mask_token_id=int(self._mask_token_id),
-        )
-        noise_embedding = self._embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+        fused_ring = None
+        peer = self._fused_block_prep()
+        if peer is not None:
+            # L2: ids, positions, verify slots, an unpaged ring's locs and the noise embedding (each row from
+            # its owner rank: no all-reduce) in one launch; the same values as the ops below.
+            ring = self._ring
+            input_embeds, fused_ring = prepare_dflash_draft_block_embed(
+                bonus_tokens=draft_input.bonus_tokens.view(-1),
+                prefix_lens=prefix_lens.view(-1),
+                req_pool_indices=batch.req_pool_indices.view(-1),
+                req_to_token=target_runner.req_to_token_pool.req_to_token,
+                block_ids_out=block_ids,
+                positions_out=positions_2d,
+                cache_loc_out=verify_out_cache_loc_2d,
+                mask_token_id=int(self._mask_token_id),
+                peer=peer,
+                ring_rows_per_req=int(ring.rows_per_req) if ring is not None else 0,
+                ring_dcp_size=int(ring.dcp_size) if ring is not None else 1,
+            )
+        else:
+            _prepare_dflash_draft_block_unchecked(
+                bonus_tokens=draft_input.bonus_tokens.view(-1),
+                prefix_lens=prefix_lens.view(-1),
+                req_pool_indices=batch.req_pool_indices.view(-1),
+                req_to_token=target_runner.req_to_token_pool.req_to_token,
+                block_ids_out=block_ids,
+                positions_out=positions_2d,
+                cache_loc_out=verify_out_cache_loc_2d,
+                mask_token_id=int(self._mask_token_id),
+            )
+            noise_embedding = self._embed_module(block_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
+            input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
         iteration_ids = target_runner.runner_ids.plan(
@@ -1079,8 +1113,10 @@ class K31DFlashRuntime:
         ring_locs = window_ring_locs = None
         if self._ring is not None:
             # The draft forward writes the block's KV rows at the ring's locations.
-            ring_locs = self._ring.block_locs(
-                batch.req_pool_indices, positions, block_size
+            ring_locs = (
+                fused_ring
+                if fused_ring is not None
+                else self._ring.block_locs(batch.req_pool_indices, positions, block_size)
             )
             forward_batch.out_cache_loc = ring_locs
             forward_batch.out_cache_loc_virtual = None
@@ -1117,6 +1153,30 @@ class K31DFlashRuntime:
             forward_batch=forward_batch,
             draft_input=draft_input,
         )
+
+    def _fused_block_prep(self):
+        """The embedding's peer table where _prepare_block runs the one-launch block prep (L2), else None:
+        SGLang offers the op and the peer-gather table, no noise scale, and the ring (if any) is unpaged.
+        SGLANG_NVIDIA_MEGAKERNEL_BLOCK_PREP=0 (development A/B switch) keeps the separate ops."""
+        if self._block_prep is None:
+            peer = getattr(self._embed_module, "_peer_gather", None)
+            ring = self._ring
+            ok = (
+                prepare_dflash_draft_block_embed is not None
+                and peer is not None
+                and self._noise_embed_scale == 1.0
+                and (ring is None or not getattr(ring, "paged", True))
+                and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_BLOCK_PREP", "1").strip() != "0"
+            )
+            self._block_prep = (peer,) if ok else (None,)
+            if self._target_tp_rank == 0:
+                logger.info(
+                    "DFLASH draft block prep: %s",
+                    "one launch (ids, positions, slots, ring locs, peer-gathered noise embedding)"
+                    if ok
+                    else "separate ops",
+                )
+        return self._block_prep[0]
 
     def _draft(self, block: _DraftBlock, sampling_info, *, bs, sampled, draft_ready=None):
         """The draft graph (megakernel chain + head, or SGLang's draft with its sampler)
@@ -1342,7 +1402,7 @@ class K31DFlashRuntime:
                     q_rows=selector_q_rows,
                 )
                 accept_len, bonus = decided[:2]
-                if not topp.broadcast:
+                if not topp.broadcast and len(decided) == 4:
                     # Every rank decided the same block and committed it in the launch.
                     committed = decided[2:]
             else:
