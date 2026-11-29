@@ -33,7 +33,10 @@ rollback / track windows (contiguous [K-1, dim] copies, KDA's dense window layou
 
 Each fold step reduces the warp's 8 column dots with one transposed warp reduction (the same
 additions as the per-column butterfly, see ``fold_step``): 9 + 8 shuffles per step instead of
-40, which were the kernel's main stall (GB300: 5-12 % faster at 1-8 requests, bitwise)."""
+40, which were the kernel's main stall (GB300: 5-12 % faster at 1-8 requests, bitwise). The
+launch also writes the round's committed lengths (base + commit, once per request), which
+SGLang's round made in two eager launches before it, and reads the forward's int64 track
+slots as they are (no cast launch)."""
 
 from functools import cache
 
@@ -107,10 +110,11 @@ def pair_sum(x0, x1, x2, x3):
 class KdaCommit:
     """Arguments (addresses in bytes, strides in elements): temporal, rawk, rawv, gk, beta
     addresses; their layer strides; slots [B] int32 (mamba slot, -1 = padded), commit_lens [B]
-    int32, prefix_lens [B] int64, track_slots [B] int32 (-1 = no track); conv address, conv
-    layer / slot strides, conv slot count; window address, window layer / request / step
-    strides, window request and step counts. ``record_bytes``: 2 (BF16) or 4 (FP32) raw k / v
-    records."""
+    int32, prefix_lens [B] int64, track_slots [B] int64 (-1 = no track; the forward's own
+    dtype); conv address, conv layer / slot strides, conv slot count; window address, window
+    layer / request / step strides, window request and step counts; base_lens [B] int64 and
+    new_lens [B] int64 (new_lens = base_lens + commit_lens, the round's committed lengths).
+    ``record_bytes``: 2 (BF16) or 4 (FP32) raw k / v records."""
 
     def __init__(
         self,
@@ -147,6 +151,7 @@ class KdaCommit:
         temporal, rawk, rawv, gk, beta = args[0:5]
         temporal_layer, rawk_layer, rawv_layer, gk_layer, beta_layer = args[5:10]
         slots, commit_lens, prefix_lens, track_slots = args[10:14]
+        base_lens, new_lens = args[24:26]
         conv, conv_layer, conv_slot, conv_slots = args[14:18]
         (
             window,
@@ -192,6 +197,9 @@ class KdaCommit:
         commit = Int64(commit_lens[request])
         prefix = Int64(prefix_lens[request])
         track = Int64(track_slots[request])
+        # The round's committed lengths (SGLang's round: a cast and an add after this).
+        if (head_layer == 0) & (half == 0) & (tid == 0):
+            new_lens[request] = base_lens[request] + commit
         # _prepare_dflash_mamba_commit: the step whose post-state crosses a track interval
         interval = Int64(self.track_interval)
         post = prefix + commit
@@ -431,13 +439,14 @@ def compile_kda_commit(
     # The request count is symbolic: one compile serves every batch the host commits (an
     # unpadded bs keyed the cache and compiled at serving time).
     vec32 = fake((cute.sym_int(),), (1,), torch.int32, 4)
-    vec64 = fake((cute.sym_int(),), (1,), torch.int64, 8)
+    vec64 = lambda: fake((cute.sym_int(),), (1,), torch.int64, 8)
     i64, i32 = cutlass.Int64(0), cutlass.Int32(0)
     args = (
         (i64,) * 10
-        + (vec32, vec32, vec64, vec32)
+        + (vec32, vec32, vec64(), vec64())
         + (i64, i64, i64, i32)
         + (i64, i64, i64, i64, i32, i32)
+        + (vec64(), vec64())
     )
     kernel = KdaCommit(
         layers, heads, k_heads, dim, ring, conv_elems, track_interval, record_bytes
@@ -471,12 +480,15 @@ def kda_commit(
     prefix_lens,
     track_slots,
     track_interval,
+    base_lens,
+    new_lens,
 ):
     """Launch KdaCommit on the current stream. Tensors as the MambaPool holds them: temporal
     [layers, slots, HV, V, K] fp32, rawk [layers, slots, H, L, K] / rawv [layers, slots, HV, L, V]
     records of one dtype, bf16 or fp32, gk [layers, slots, HV, L, K] / beta [layers, slots, HV, L]
     fp32, conv [layers, slots, K-1, dim] bf16 and its intermediate window [layers, requests, D,
-    K-1, dim] bf16 (KDA's dense layout)."""
+    K-1, dim] bf16 (KDA's dense layout). slots / commit_lens int32, prefix_lens / track_slots
+    int64 [B]; ``new_lens`` [B] int64 receives ``base_lens`` [B] int64 + commit_lens."""
     layers, _, heads, dim, _ = temporal.shape
     k_heads, ring = rawk.shape[2], rawk.shape[3]
     conv_elems = conv.shape[2] * conv.shape[3]
@@ -490,8 +502,10 @@ def kda_commit(
     dtypes = (
         conv.dtype == window.dtype == torch.bfloat16
         and temporal.dtype == gk.dtype == beta.dtype == torch.float32
-        and slots.dtype == commit_lens.dtype == track_slots.dtype == torch.int32
-        and prefix_lens.dtype == torch.int64
+        and slots.dtype == commit_lens.dtype == torch.int32
+        and prefix_lens.dtype == track_slots.dtype == torch.int64
+        and base_lens.dtype == new_lens.dtype == torch.int64
+        and base_lens.shape[0] >= slots.shape[0] <= new_lens.shape[0]
     )
     if not (layouts and dtypes):
         raise ValueError(
@@ -515,7 +529,7 @@ def kda_commit(
         dynamic_view(slots, 4),
         dynamic_view(commit_lens, 4),
         dynamic_view(prefix_lens, 8),
-        dynamic_view(track_slots, 4),
+        dynamic_view(track_slots, 8),
     )
     args += (address(conv), stride(conv), stride(conv, 1), cutlass.Int32(conv.shape[1]))
     args += (
@@ -526,4 +540,5 @@ def kda_commit(
         cutlass.Int32(window.shape[1]),
         cutlass.Int32(window.shape[2]),
     )
+    args += (dynamic_view(base_lens, 8), dynamic_view(new_lens, 8))
     code(*args, stream(temporal.device))

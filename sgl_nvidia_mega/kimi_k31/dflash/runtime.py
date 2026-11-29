@@ -1366,29 +1366,47 @@ class K31DFlashRuntime:
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
 
     def _commit(self, batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens):
-        """The recurrent-state commit of the accepted steps; returns the new lengths."""
+        """The recurrent-state commit of the accepted steps; returns the new lengths.
+        The megakernel commit writes them (prefix + commit, int64) in its own launch
+        instead of a cast and an add before it."""
         prefix_lens = block.prefix_lens
-        if new_seq_lens is None:
-            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
-        if not self._recurrent_commit:
+        if not (self._recurrent_commit and self._kda_on_megakernel):
+            if new_seq_lens is None:
+                new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+            if self._recurrent_commit:
+                self._commit_state(
+                    batch=batch,
+                    seq_lens_pre_verify=seq_lens_pre_verify,
+                    seq_lens_post_verify=new_seq_lens,
+                    commit_lens=commit_lens,
+                )
             return new_seq_lens
-        self._commit_state(
+        fused = new_seq_lens is None and prefix_lens.dtype == torch.int64
+        if new_seq_lens is None and not fused:
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        # Simulated acceptance may have set the lengths: the launch's go to a scratch.
+        lens = torch.empty_like(prefix_lens, dtype=torch.int64)
+        self._commit_on_megakernel(
             batch=batch,
             seq_lens_pre_verify=seq_lens_pre_verify,
-            seq_lens_post_verify=new_seq_lens,
             commit_lens=commit_lens,
+            base_lens=prefix_lens.to(torch.int64),
+            new_lens=lens,
         )
-        return new_seq_lens
+        return lens if fused else new_seq_lens
 
     def _commit_on_megakernel(
-        self, *, batch, seq_lens_pre_verify, seq_lens_post_verify, commit_lens
+        self, *, batch, seq_lens_pre_verify, commit_lens, base_lens, new_lens
     ) -> None:
-        """The KDA commit, as SGLang's update_target_mamba_state_after_verify."""
+        """The KDA commit, as SGLang's update_target_mamba_state_after_verify; its launch
+        also writes ``new_lens`` = ``base_lens`` + ``commit_lens``."""
         _require(
             self._kda._megakernel_kda_commit(
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 commit_lens=commit_lens,
+                base_lens=base_lens,
+                new_lens=new_lens,
             ),
             "the KDA commit declined the target's recurrent state",
         )
