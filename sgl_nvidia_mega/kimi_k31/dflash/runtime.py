@@ -110,16 +110,17 @@ SGLANG_READS = {
         "speculative_draft_window_size",
         "speculative_dflash_draft_kv_ring",
         "speculative_use_block_verification",
+        "speculative_domino_candidate_pool_size",
     ),
+    "srt/mem_cache/memory_pool.py": ("req_generation",),
+    "srt/model_executor/model_runner.py": ("req_to_token_pool",),
     "srt/speculative/dflash_info.py": ("DFlashVerifyInput", "prepare_for_verify"),
-    "srt/speculative/dflash_utils.py": (
-        "apply_dflash_simulated_acceptance",
-        "is_domino",
-    ),
+    "srt/speculative/dflash_utils.py": ("apply_dflash_simulated_acceptance",),
     "srt/speculative/dflash_worker_v2.py": (
         "_commit_accept",
         "_is_all_greedy",
         "_resolve_dflash_embedding_module",
+        "_append_target_hidden_decode(corrector_locs)",
     ),
     "srt/speculative/target_verify.py": (
         "adjust_verify_logits",
@@ -162,6 +163,10 @@ SGLANG_READS = {
         "need_top_k_sampling",
         "need_top_p_sampling",
     ),
+}
+# The corrector draft's window, read only with the corrector bindings (_SERVES_CORRECTOR).
+SGLANG_OPTIONAL_READS = {
+    "srt/speculative/domino_corrector.py": ("verify_locs", "start_windows"),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
 # its digest must match. _plain_deferral_refused, _arm_plain_deferral and
@@ -214,6 +219,14 @@ DFLASH_STOCK_BINDINGS = frozenset(
 )
 # No setup guards: the build offers what the runtime runs on (see the module docstring).
 DFLASH_GUARDS: dict = {}
+# The corrector draft's state (its head and per-request window, and the PD decode cold
+# start), bound by an SGLang that serves corrector drafts and guards them by value sets
+# (both arrive together). With all of them bound the runtime serves corrector and other
+# drafts alike; otherwise SGLang's binding declines corrector drafts by default.
+DFLASH_CORRECTOR_BINDINGS = frozenset(
+    {"corrector", "corrector_context", "corrector_cold_start"}
+)
+_SERVES_CORRECTOR = DFLASH_CORRECTOR_BINDINGS <= BINDINGS.keys()
 
 logger = logging.getLogger(__name__)
 
@@ -236,8 +249,16 @@ class K31DFlashRuntime:
     """One per DFlash worker, over the target's ``BuiltK31Verify``."""
 
     # SGLang raises on a name it does not bind: declare its phases only where it has them.
-    bindings = DFLASH_BINDINGS | (DFLASH_STOCK_BINDINGS & BINDINGS.keys())
-    guards = DFLASH_GUARDS
+    bindings = (
+        DFLASH_BINDINGS
+        | (DFLASH_STOCK_BINDINGS & BINDINGS.keys())
+        | (DFLASH_CORRECTOR_BINDINGS if _SERVES_CORRECTOR else frozenset())
+    )
+    guards = (
+        {**DFLASH_GUARDS, "corrector": frozenset({False, True})}
+        if _SERVES_CORRECTOR
+        else DFLASH_GUARDS
+    )
 
     def __init__(self, binding: Any, built: Any) -> None:
         pull = binding.pull
@@ -266,7 +287,14 @@ class K31DFlashRuntime:
         self._compact_draft_cache = spec.speculative_draft_window_size is not None
         self._draft_kv_ring = spec.speculative_dflash_draft_kv_ring
         self._block_verification = spec.speculative_use_block_verification
-        self._is_domino = self.draft_model.draft_config.is_domino
+        # The corrector's head and window: its rollout runs in SGLang's draft sampler; the
+        # round keeps its window (the aux appends to it) and starts new windows.
+        self._corrector = pull("corrector") if _SERVES_CORRECTOR else None
+        # The window is allocated with the KV pools, after this; draft_sampler binds it.
+        self._corrector_context = None
+        self._corrector_cold_start = (
+            pull("corrector_cold_start") if self._corrector is not None else False
+        )
         # SGLang binds its own phases (DFLASH_STOCK_BINDINGS); without them every phase
         # must run on the megakernel.
         self._stock = DFLASH_STOCK_BINDINGS <= self.bindings
@@ -286,7 +314,7 @@ class K31DFlashRuntime:
         # Why no round runs here; draft_sampler clears it once it picks the phases.
         self._stock_reason = (
             "no draft cuda graph (the worker asks for the draft sampler only when it "
-            "captures one for a selector draft)"
+            "captures one for a selector or corrector draft)"
         )
         self._declined = set()
         # SGLang sets a batch's decode-graph flag only under MLP sync.
@@ -336,17 +364,30 @@ class K31DFlashRuntime:
             or self._plain_deferral_refused("sampled accept")
         ):
             return None
+        width = self._candidate_width()
+        if width is None:
+            return None
         lm_head = unwrap_lora_layer(self._target_model.lm_head)
         if not built.prepare_sampled_accept(
             vocab_size=int(target_lp.vocab_size),
             softcap=target_lp.final_logit_softcapping or None,
             shard_width=int(lm_head.num_embeddings_per_partition),
             seed=int(torch.initial_seed()),
-            topk=int(self.selector.top_k),
+            topk=width,
         ):
             return None
         self._arm_plain_deferral("sampled accept")
         return built
+
+    def _candidate_width(self) -> Optional[int]:
+        """Candidates per proposed row that a sampled draft hands the accept with their
+        q: the selector's top-k, or the corrector's block-shared pool; None for a draft
+        that proposes no candidate set (the build then declines nothing: none is asked)."""
+        if self.selector is not None:
+            return int(self.selector.top_k)
+        if self._corrector is not None:
+            return int(get_spec().speculative_domino_candidate_pool_size) or None
+        return None
 
     def _plain_deferral_refused(self, consumer: str) -> bool:
         target_lp = self._target_logits_processor
@@ -387,6 +428,13 @@ class K31DFlashRuntime:
         the same on every rank."""
         pull = self._binding.pull
         self._draft_runner = pull("draft_model_runner")
+        if self._corrector is not None:
+            # Set by the worker's alloc_memory_pool, which runs before the graphs capture.
+            self._corrector_context = pull("corrector_context")
+            _require(
+                self._corrector_context is not None,
+                "a corrector draft without its window (alloc_memory_pool did not run)",
+            )
         self._recurrent_commit = pull("need_mamba_verify_commit")
         self._embed_module = unwrap_lora_layer(
             _resolve_dflash_embedding_module(self.draft_model, self._target_model)
@@ -417,6 +465,8 @@ class K31DFlashRuntime:
         sliding = (
             self._draft_runner.runner_ids.space(IdSpaceKind.SLIDING_WINDOW) is not None
         )
+        # The aux writes the per-slot draft table and holds no sliding-window locations; a
+        # corrector's window is appended in the same graph (AuxGraphs).
         aux_mk = self._aux_chain is not None and not self._draft_kv_ring and not sliding
         kda_mk = self._recurrent_commit and self._kda.serves()
         reason = self._round_reason(
@@ -570,8 +620,15 @@ class K31DFlashRuntime:
             or sampling_info.sampling_mask_batch_indices is not None
         ):
             return "adjusted logits"
+        if not sampled:
+            return None
+        # A sampled batch needs the q its draft drew from. A draft that draws none (a
+        # corrector with no candidate pool) is verified by SGLang's target-only sampled
+        # verify, which no bound member offers: its round, not a greedy accept here.
+        if not self._draft_sampler().sampling_enabled:
+            return "a sampled batch whose draft draws no q"
         # SGLang's sampled accept serves what the megakernel's does not.
-        if not sampled or self._stock_sampled_accept is not None:
+        if self._stock_sampled_accept is not None:
             return None
         if sampling_info.need_top_k_sampling or sampling_info.need_top_p_sampling:
             return "top-k/top-p"
@@ -592,6 +649,13 @@ class K31DFlashRuntime:
             torch.get_device_module(self.device).current_stream()
         )
         block = self._prepare_block(batch, bs=bs)
+        if self._corrector_cold_start:
+            # As SGLang's round: a PD decode server starts each new request's window
+            # before the draft reads it.
+            self._corrector_context.start_windows(
+                batch.reqs,
+                self._target_worker.model_runner.req_to_token_pool.req_generation,
+            )
         selector_sample = self._draft(block, sampling_info, bs=bs, sampled=sampled)
         target_out, seq_lens_pre_verify = self._verify(batch, block)
         logits_output = target_out.logits_output
@@ -604,7 +668,13 @@ class K31DFlashRuntime:
         # Before the aux: the next round's host reads the lengths without waiting on it.
         if on_publish is not None:
             on_publish(new_seq_lens)
-        aux_done = self._append_aux(block, logits_output, commit_lens, bs=bs)
+        aux_done = self._append_aux(
+            block,
+            logits_output,
+            commit_lens,
+            bs=bs,
+            req_pool_indices=batch.req_pool_indices,
+        )
         return self._result(
             target_out, out_tokens, commit_lens, bonus, new_seq_lens, aux_done
         )
@@ -746,16 +816,19 @@ class K31DFlashRuntime:
             draft_input=draft_input,
         )
 
+    def _draft_sampler(self):
+        """The draft graph's sampler: the megakernel head, or SGLang's, which the worker
+        folds in once draft_sampler returns None (bound at the first round)."""
+        if self._sampler is None:
+            self._sampler = self._binding.pull("draft_sampler")
+        return self._sampler
+
     def _draft(self, block: _DraftBlock, sampling_info, *, bs, sampled):
         """The draft graph (megakernel chain + head, or SGLang's draft with its sampler)
-        proposes the block into ``block.draft_tokens``; returns the selector's
-        (candidate ids, q rows) for a sampled batch, else None (as SGLang's round, a
-        Domino draft accepts greedily)."""
+        proposes the block into ``block.draft_tokens``; returns the draft's
+        (candidate ids, q rows) for a sampled batch, else None (a greedy batch)."""
         block_size = int(self.block_size)
-        sampler = self._sampler
-        if sampler is None:
-            # SGLang's, which the worker folds in once draft_sampler returns None.
-            sampler = self._sampler = self._binding.pull("draft_sampler")
+        sampler = self._draft_sampler()
         # Consumed by the in-graph sample; must be staged before the replay.
         sampler.stage_sampling_params(bs=bs, sampling_info=sampling_info)
         # An aux append SGLang's round left on its side stream writes the draft KV.
@@ -768,10 +841,9 @@ class K31DFlashRuntime:
         if not draft_out.can_run_graph:
             raise RuntimeError(f"K3.1 DFlash runtime: the draft ran eager at bs={bs}")
         draft_next = sampler.out[: bs * (block_size - 1)].view(bs, block_size - 1)
+        # A sampled round reaches here only with a draft that drew q (_unserved).
         selector_sample = (
-            (sampler.candidate_out[:bs], sampler.q_out[:bs])
-            if sampled and sampler.sampling_enabled and not self._is_domino
-            else None
+            (sampler.candidate_out[:bs], sampler.q_out[:bs]) if sampled else None
         )
         draft_tokens, block_ids = block.draft_tokens, block.block_ids
         # try_small_copy declines what it cannot copy in one launch.
@@ -959,7 +1031,9 @@ class K31DFlashRuntime:
             "the KDA commit declined the target's recurrent state",
         )
 
-    def _append_aux(self, block: _DraftBlock, logits_output, commit_lens, *, bs):
+    def _append_aux(
+        self, block: _DraftBlock, logits_output, commit_lens, *, bs, req_pool_indices
+    ):
         """The committed rows' target hidden states into the draft KV: the megakernel
         aux graph on the main stream (a collective) where the chain offers the rows,
         else SGLang's aux graph. Returns SGLang's side-stream event when it ran there."""
@@ -974,6 +1048,14 @@ class K31DFlashRuntime:
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         runner_ids = self._draft_runner.runner_ids
         cache_loc = block.iteration_ids.write_ids(runner_ids)
+        corrector_locs = None
+        if self._corrector is not None:
+            # The committed rows' ring slots of each request's window.
+            corrector_locs = self._corrector_context.verify_locs(
+                req_pool_indices,
+                block.positions.view(bs, block_size),
+                commit_lens,
+            )
         if bs * block_size not in self._aux_rows:
             self._stock_aux(
                 target_hidden=hidden.reshape(-1, hidden.shape[-1]),
@@ -984,6 +1066,10 @@ class K31DFlashRuntime:
                 swa_cache_loc=block.iteration_ids.write_ids(
                     runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
                 ),
+                # Only for a corrector draft: an SGLang without correctors has no such argument.
+                **(
+                    {} if corrector_locs is None else {"corrector_locs": corrector_locs}
+                ),
             )
             return self._binding.pull("aux_done") if self._aux_overlap else None
         self._aux._append_target_hidden_megakernel(
@@ -992,6 +1078,9 @@ class K31DFlashRuntime:
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(block.verify_out_cache_loc_2d.shape),
             commit_lens=commit_lens,
+            corrector=self._corrector,
+            corrector_context=self._corrector_context,
+            corrector_locs=corrector_locs,
         )
         return None
 
