@@ -14,7 +14,7 @@ own Philox draws, an exponential race for the bonus, exact top-p masses).
 Every rank runs it on the same gathered logits, draft block, candidates, q and Philox offset, and its reductions
 run in a fixed order, so every rank decides the same block bit for bit: no rank-0 broadcast follows it, and its
 deciding CTA writes the committed block and its length (the stock ``_commit_accept``) in the same launch. Each
-verify row is one cluster of 16 CTAs where the round's rows all fit at once, else of 8.
+verify row is one cluster of 16 CTAs at up to WIDE_MAX_ROWS rows (where they all fit at once), else of 8.
 
 It serves a sampled batch with or without top-p; a batch with top-k or min-p, or verify logits or candidates
 of a layout or size it was not built for, runs SGLang's sampled accept, the reason logged once on TP rank 0.
@@ -23,7 +23,8 @@ Every condition is host state the ranks share.
 ``SGLANG_NVIDIA_MEGAKERNEL_TOPP_ACCEPT`` (an A/B switch for development, read once when the runtime is
 built): ``0`` keeps SGLang's sampled accept everywhere; unset or ``1`` builds this one where the device
 serves it (SM100 / SM103, whose ``sm103/`` code it is). Development A/B switches of its shape, read with it:
-``SGLANG_NVIDIA_MEGAKERNEL_TOPP_WIDE=0`` keeps 8-CTA clusters at every width;
+``SGLANG_NVIDIA_MEGAKERNEL_TOPP_WIDE=0`` keeps 8-CTA clusters at every width, ``_TOPP_WIDE_ROWS=<n>`` moves the
+16-CTA cap (default WIDE_MAX_ROWS);
 ``SGLANG_NVIDIA_MEGAKERNEL_TOPP_BROADCAST=1`` keeps the rank-0 broadcast (and the stock commit) after it;
 ``SGLANG_NVIDIA_MEGAKERNEL_TOPP_SMEM=<bytes>`` raises each CTA's SMEM request (keeps other kernels' CTAs off
 its SMs); ``SGLANG_NVIDIA_MEGAKERNEL_TOPP_XCHECK=<n>`` all-gathers every n-th decision over the TP group and
@@ -52,6 +53,11 @@ SGLANG_READS = {
 
 TOGGLE = "SGLANG_NVIDIA_MEGAKERNEL_TOPP_ACCEPT"
 WIDE = "SGLANG_NVIDIA_MEGAKERNEL_TOPP_WIDE"
+WIDE_ROWS = "SGLANG_NVIDIA_MEGAKERNEL_TOPP_WIDE_ROWS"
+# 16-CTA clusters up to this many verify rows (K5 / K7 at one request). In the engine the round's aux fc GEMM runs
+# beside the accept on its side stream; there a 16-CTA launch at 12-16 rows takes SMs the GEMM would use and is
+# slower than the 8-CTA one (GB300 nsys, K5 b2: 83 vs 74 us), while at 6-8 rows it is never slower.
+WIDE_MAX_ROWS = 8
 BROADCAST = "SGLANG_NVIDIA_MEGAKERNEL_TOPP_BROADCAST"
 SMEM = "SGLANG_NVIDIA_MEGAKERNEL_TOPP_SMEM"
 XCHECK = "SGLANG_NVIDIA_MEGAKERNEL_TOPP_XCHECK"
@@ -161,6 +167,7 @@ class TopPAcceptPhase:
                     max_candidates=MAX_CANDIDATES,
                     seed=int(seed),
                     wide=_flag(environ, WIDE, "1"),
+                    wide_max_rows=_int(environ, WIDE_ROWS) or WIDE_MAX_ROWS,
                     smem=_int(environ, SMEM),
                 )
         if reason is not None:

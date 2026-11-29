@@ -121,6 +121,7 @@ struct __align__(16) Shared {
   float base, target, sk;
   uint32_t prefix;
   int qk, last, tau;
+  int64_t bonus;
   float scale;
   float a[kMaxQ], coin[kMaxQ], resid[kMaxQ], rscale[kMaxQ], race_v[kMaxQ];
   int race_t[kMaxQ];
@@ -394,9 +395,11 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     }
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
+      // `active` is the same in every thread: an inactive row's (zero) partials need no reduction
+      if (!((active >> u) & 1u)) continue;
       const float r = warp_sum(acc[u]);
       warp_argmin(best[u], tok[u]);
-      if (lane == 0 && j0 + u < gamma) {
+      if (lane == 0) {
         part_r[j0 + u][warp] = r;
         part_v[j0 + u][warp] = best[u];
         part_t[j0 + u][warp] = tok[u];
@@ -404,7 +407,7 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     }
   }
   __syncthreads();
-  if (tid < gamma) {
+  if (tid < gamma && (sh.need_r[tid] || sh.need_race[tid])) {
     const int j = tid;
     float r = 0.f, bv = INFINITY;
     int bt = INT_MAX;
@@ -454,11 +457,8 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     p.accept_len[b] = tau;
     p.bonus[b] = token;
     if (p.commit_lens != nullptr) p.commit_lens[b] = tau + 1;
-    if (p.out_tokens != nullptr) {
-      // As the stock commit: the block's drafts shifted left, 0 in the last slot, the bonus at tau.
-      int64_t* out = p.out_tokens + static_cast<int64_t>(b) * Q;
-      for (int i = 0; i < Q; ++i) out[i] = i == tau ? token : (i < gamma ? p.tokens[b * p.tok_sb + i + 1] : 0);
-    }
+    sh.tau = tau;
+    sh.bonus = token;
     p.counters[2 + b] = 0u;
     DPROF(23);
     __threadfence();
@@ -467,6 +467,14 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     if (done == static_cast<uint32_t>(p.bs - 1)) {
       p.counters[0] = 0u;
       p.counters[1] = offset + 1u;
+    }
+  }
+  if (p.out_tokens != nullptr) {
+    // As the stock commit: the block's drafts shifted left, 0 in the last slot, the bonus at tau (one thread each).
+    __syncthreads();
+    if (tid < Q) {
+      const int64_t v = tid == sh.tau ? sh.bonus : (tid < gamma ? p.tokens[b * p.tok_sb + tid + 1] : 0);
+      p.out_tokens[static_cast<int64_t>(b) * Q + tid] = v;
     }
   }
 }

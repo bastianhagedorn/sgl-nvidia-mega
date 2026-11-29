@@ -61,7 +61,8 @@ class TopPAccept:
     built at load. ``run`` is one launch on the current stream; it reads nothing on the host.
 
     ``cluster``: the narrow cluster (8 or 16; default the smallest that holds a row); ``wide``: also launch
-    clusters of 16 for the rows that all fit at once (default on); ``smem``: the dynamic SMEM each CTA requests
+    clusters of 16 for the rows that all fit at once (default on), up to ``wide_max_rows`` rows (0: no cap);
+    ``smem``: the dynamic SMEM each CTA requests
     (default what its slice needs; more keeps other kernels' CTAs off its SMs)."""
 
     def __init__(
@@ -74,6 +75,7 @@ class TopPAccept:
         seed,
         cluster=None,
         wide=True,
+        wide_max_rows=0,
         smem=0,
         profile=False,
     ):
@@ -88,12 +90,14 @@ class TopPAccept:
         self.smem_floor = int(smem)
         with torch.cuda.device(device):
             self.smem = {c: self._smem(c) for c in CLUSTERS}
-            # rows a launch of 16-CTA clusters serves in one wave (0: none)
+            # rows a launch of 16-CTA clusters serves: all in one wave, and at most wide_max_rows (0: no cap)
             self.wide_rows = (
                 int(self.module.max_clusters(WIDE_CLUSTER, self.smem[WIDE_CLUSTER]))
                 if wide and self.cluster < WIDE_CLUSTER
                 else 0
             )
+            if wide_max_rows > 0:
+                self.wide_rows = min(self.wide_rows, int(wide_max_rows))
         # globaltimer ns at the phase ends of row 0's first CTA (profile builds only)
         self.prof = torch.zeros(
             (24 if profile else 0,), dtype=torch.int64, device=device
