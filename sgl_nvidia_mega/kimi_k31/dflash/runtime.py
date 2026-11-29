@@ -726,7 +726,14 @@ class K31DFlashRuntime:
                 draft,
                 aux,
                 "mk" if self._megakernel_sampled is not None else "sglang",
-                "mk" if self._broadcast is not None else "-",
+                (
+                    "mk"
+                    if self._broadcast is not None
+                    and (self._topp_accept is None or self._topp_accept.broadcast)
+                    else "none after the top-p accept (rank-invariant), else mk"
+                    if self._broadcast is not None
+                    else "-"
+                ),
                 commit,
                 served,
             )
@@ -1285,6 +1292,8 @@ class K31DFlashRuntime:
             )[:5]
         selector_candidate_ids, selector_q_rows = selector_sample
         sampled = self._megakernel_sampled
+        # (out_tokens, commit_lens) where the accept committed its decision itself.
+        committed = None
         if (
             sampled is not None
             and deferred
@@ -1325,13 +1334,17 @@ class K31DFlashRuntime:
                 sampling_info, shard, selector_candidate_ids, selector_q_rows, bs=bs
             ):
                 # The same accept in one launch on the gathered logits (topp_accept.py).
-                accept_len, bonus = topp.run(
+                decided = topp.run(
                     logits=shard,
                     sampling_info=sampling_info,
                     candidates=draft_tokens,
                     candidate_ids=selector_candidate_ids,
                     q_rows=selector_q_rows,
                 )
+                accept_len, bonus = decided[:2]
+                if not topp.broadcast:
+                    # Every rank decided the same block and committed it in the launch.
+                    committed = decided[2:]
             else:
                 accept_len, bonus, _ = self._stock_sampled_accept(
                     candidates=draft_tokens,
@@ -1342,10 +1355,13 @@ class K31DFlashRuntime:
                     draft_input=block.draft_input,
                 )
             # Rank 0's decision on every rank (in place), one multicast hop.
-            if self._broadcast is not None:
+            if self._broadcast is not None and committed is None:
                 self._broadcast(accept_len, bonus)
             target_predict, logits = None, shard
-        out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
+        if committed is None:
+            out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
+        else:
+            out_tokens, commit_lens = committed
         new_seq_lens = None
         if SIMULATE_ACC_LEN > 0:
             new_seq_lens = apply_dflash_simulated_acceptance(
