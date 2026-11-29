@@ -6,6 +6,7 @@ the sparse q, the bonus by an exponential race split into the row's non-candidat
 candidate race) against the closed-form distribution of SGLang's rule."""
 
 import logging
+import os
 import math
 import types
 import unittest
@@ -31,6 +32,7 @@ class _Kernel:
     """The sm103 kernel wrapper's interface, recording its calls."""
 
     cluster, max_rows, max_candidates = 8, 64, 4096
+    wide_rows, smem = 0, {8: 0, 16: 0}
 
     def __init__(self, *a, **kw):
         self.built = (a, kw)
@@ -45,10 +47,17 @@ class _Kernel:
 
     def run(self, **kw):
         self.calls.append(kw)
-        bs = kw["candidates"].shape[0]
-        return torch.full((bs,), 3, dtype=torch.int32), torch.full(
+        bs, block = kw["candidates"].shape
+        out = torch.full((bs,), 3, dtype=torch.int32), torch.full(
             (bs,), 5, dtype=torch.int64
         )
+        if kw.get("commit"):
+            # the committed block and its length, as the kernel's deciding CTA writes them
+            out += (
+                torch.zeros((bs, block), dtype=torch.int64),
+                torch.full((bs,), 4, dtype=torch.int32),
+            )
+        return out
 
 
 class TopPAcceptSwitch(unittest.TestCase):
@@ -275,14 +284,18 @@ class TopPAcceptHandBack(unittest.TestCase):
         tokens = torch.zeros(1, 8, dtype=torch.int64)
         for need_top_p in (True, False):
             info = _info(need_top_p_sampling=need_top_p)
-            accept_len, bonus = self.phase.run(
+            out = self.phase.run(
                 logits=self.logits,
                 sampling_info=info,
                 candidates=tokens,
                 candidate_ids=self.ids,
                 q_rows=self.q,
             )
+            accept_len, bonus = out[:2]
             kw = self.phase.kernel.calls[-1]
+            # no rank-0 broadcast follows: the launch also commits the block
+            self.assertTrue(kw["commit"])
+            self.assertEqual(len(out), 4)
             self.assertIs(kw["top_ps"], info.top_ps if need_top_p else None)
             self.assertIs(kw["temperatures"], info.temperatures)
             self.assertTrue(kw["block_verification"])
@@ -356,7 +369,7 @@ class K31DFlashRuntimeTopPAccept(split_merge.K31DFlashRuntimeRound):
         self.assertIsNotNone(out)
         return self.calls[self.calls.index("verify") + 1 :]
 
-    def test_a_top_p_round_runs_it_before_the_rank0_broadcast(self):
+    def test_a_top_p_round_runs_it_without_the_rank0_broadcast(self):
         for block_verification in (True, False):
             with self.subTest(block_verification=block_verification):
                 self.spec.speculative_use_block_verification = block_verification
@@ -366,27 +379,44 @@ class K31DFlashRuntimeTopPAccept(split_merge.K31DFlashRuntimeRound):
                     runtime._topp_accept.block_verification, block_verification
                 )
                 accept = self._accept_calls(runtime, need_top_p_sampling=True)
+                # every rank decides the same block: no broadcast; the launch commits it
                 self.assertEqual(
-                    accept[:6],
-                    [
-                        "is_deferred_shard",
-                        "gather",
-                        "adjust",
-                        "mk_topp_accept",
-                        "rank0_broadcast",
-                        "simulate",
-                    ],
+                    accept[:5],
+                    ["is_deferred_shard", "gather", "adjust", "mk_topp_accept", "simulate"],
                 )
+                self.assertNotIn("rank0_broadcast", accept)
                 self.assertNotIn("sglang_sampled_accept", self.calls)
                 kw = self.kernel.calls[-1]
+                self.assertTrue(kw["commit"])
                 self.assertEqual(tuple(kw["logits"].shape), (8, 32))
                 self.assertEqual(tuple(kw["candidate_ids"].shape), (1, 7, 16))
+
+    def test_the_broadcast_switch_keeps_the_rank0_broadcast_and_the_stock_commit(self):
+        from sgl_nvidia_mega.kimi_k31.dflash import topp_accept
+
+        self.spec.speculative_use_block_verification = True
+        with patch.dict(os.environ, {topp_accept.BROADCAST: "1"}):
+            runtime = self._runtime()
+        self.assertTrue(runtime._topp_accept.broadcast)
+        accept = self._accept_calls(runtime, need_top_p_sampling=True)
+        self.assertEqual(
+            accept[:6],
+            [
+                "is_deferred_shard",
+                "gather",
+                "adjust",
+                "mk_topp_accept",
+                "rank0_broadcast",
+                "simulate",
+            ],
+        )
+        self.assertFalse(self.kernel.calls[-1]["commit"])
 
     def test_a_block_verification_setup_runs_it_on_plain_sampling(self):
         self.spec.speculative_use_block_verification = True
         runtime = self._runtime()
         accept = self._accept_calls(runtime)
-        self.assertEqual(accept[3:5], ["mk_topp_accept", "rank0_broadcast"])
+        self.assertEqual(accept[3:5], ["mk_topp_accept", "simulate"])
         self.assertIsNone(self.kernel.calls[-1]["top_ps"])
 
     def test_what_it_does_not_serve_runs_sglangs_sampled_accept(self):

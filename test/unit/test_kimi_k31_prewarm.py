@@ -196,8 +196,14 @@ class K31DFlashPrewarm(K31DFlashRoundLevers):
         def run(**kw):
             counters[1] += 3
             self.calls.append("topp")
-            bs = kw["candidates"].shape[0]
-            return torch.zeros(bs, dtype=torch.int32), torch.zeros(bs, dtype=torch.int64)
+            bs, block = kw["candidates"].shape
+            # the rank-invariant phase also returns the committed block and its length
+            return (
+                torch.zeros(bs, dtype=torch.int32),
+                torch.zeros(bs, dtype=torch.int64),
+                torch.zeros((bs, block), dtype=torch.int64),
+                torch.ones(bs, dtype=torch.int32),
+            )
 
         phase.run = run
         runtime._topp_accept = phase
