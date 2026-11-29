@@ -90,6 +90,16 @@ class SmallFrontSwitches(unittest.TestCase):
                 self.assertIs(module.FRONT_ON_MAIN_SMALL, expected)
         importlib.reload(verify_binding)
 
+    def test_query_after_score_switch(self):
+        for value, expected in ((None, True), ("1", True), ("0", False)):
+            env = dict(os.environ)
+            env.pop("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_QUERY_LATE", None)
+            if value is not None:
+                env["SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_QUERY_LATE"] = value
+            with patch.dict(os.environ, env, clear=True):
+                self.assertIs(importlib.reload(verify_binding).QUERY_AFTER_SCORE_SMALL, expected)
+        importlib.reload(verify_binding)
+
     def test_small_front_tma_switch(self):
         try:
             from sgl_nvidia_mega.kimi_k31.sm103.dsa import index_front
