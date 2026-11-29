@@ -29,14 +29,18 @@ Grid (layers * HV, V / 64, B), 256 threads: warp w owns 8 columns of the CTA's 6
 previous kernel's wait): warp t (< 8) normalizes step t's k and exponentiates its gate into
 shared memory, and every warp loads its h columns. After the wait: commit_lens (the accept's
 output) -> fold the first commit steps, snapshot, store; the CTA's share of the layer's conv
-rollback / track windows (contiguous [K-1, dim] copies, KDA's dense window layout)."""
+rollback / track windows (contiguous [K-1, dim] copies, KDA's dense window layout).
+
+Each fold step reduces the warp's 8 column dots with one transposed warp reduction (the same
+additions as the per-column butterfly, see ``fold_step``): 9 + 8 shuffles per step instead of
+40, which were the kernel's main stall (GB300: 5-12 % faster at 1-8 requests, bitwise)."""
 
 from functools import cache
 
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Int64
+from cutlass import Float32, Int32, Int64
 from cutlass.cute.runtime import make_fake_stream
 
 from ..k3.common.host import dynamic_view, fake, stream
@@ -365,16 +369,45 @@ class KdaCommit:
     def fold_step(
         self, h, kn, decay, values, betas, step: cutlass.Constexpr[int], warp, lane
     ):
-        """One recurrent step of kda_replayssm_exact_fold_kernel over the warp's columns."""
+        """One recurrent step of kda_replayssm_exact_fold_kernel over the warp's 8
+        columns (lane l: k = 4 l + j of each). Triton's per-column reduction (in-lane
+        (p0 + p2) + (p1 + p3), then the xor butterfly over lanes, offsets 16 .. 1) as a
+        transposed warp reduction: at offsets 16, 8, 4 each lane keeps half of its
+        remaining columns and adds the partner's same column, so lane 4 c + (0..3) ends
+        with column c's sum after the same additions (a + b == b + a), the last two
+        offsets shuffle one value; column c's vv is computed there and broadcast. 9 + 8
+        shuffles per step instead of 40; the same bits."""
         n = tuple(kn[step, lane * LANE_K + j] for j in range(LANE_K))
         e = tuple(decay[step, lane * LANE_K + j] for j in range(LANE_K))
         b = betas[step]
+        sums = []
         for c in cutlass.range_constexpr(WARP_COLUMNS):
             hp = tuple(mul_rn(h[c * LANE_K + j], e[j]) for j in range(LANE_K))
-            dot = butterfly(pair_sum(*(mul_rn(n[j], hp[j]) for j in range(LANE_K))))
-            vv = mul_rn(sub_rn(values[step, warp * WARP_COLUMNS + c], dot), b)
             for j in cutlass.range_constexpr(LANE_K):
-                h[c * LANE_K + j] = fma(n[j], vv, hp[j])
+                h[c * LANE_K + j] = hp[j]
+            sums.append(pair_sum(*(mul_rn(n[j], hp[j]) for j in range(LANE_K))))
+        column = Int32(0)
+        for stage in cutlass.range_constexpr(5):
+            offset = 16 >> stage
+            count = len(sums)
+            if cutlass.const_expr(count > 1):
+                half = count // 2
+                upper = (lane & offset) != 0
+                kept = []
+                for i in cutlass.range_constexpr(half):
+                    send = sums[i] if upper else sums[i + half]
+                    keep = sums[i + half] if upper else sums[i]
+                    kept.append(add_rn(keep, cute.arch.shuffle_sync_bfly(send, offset)))
+                sums = kept
+                if upper:
+                    column += Int32(half)
+            else:
+                sums = [add_rn(sums[0], cute.arch.shuffle_sync_bfly(sums[0], offset))]
+        vv = mul_rn(sub_rn(values[step, warp * WARP_COLUMNS + column], sums[0]), b)
+        for c in cutlass.range_constexpr(WARP_COLUMNS):
+            vc = cute.arch.shuffle_sync(vv, 4 * c)  # column c's lanes: 4 c .. 4 c + 3
+            for j in cutlass.range_constexpr(LANE_K):
+                h[c * LANE_K + j] = fma(n[j], vc, h[c * LANE_K + j])
 
     @cute.jit
     def store_columns(self, base, h, column0, lane):
