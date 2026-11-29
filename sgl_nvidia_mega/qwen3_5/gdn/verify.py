@@ -136,7 +136,8 @@ SGLANG_MIRRORS = {
     # Without and with the early return of the GDN extend in breakable prefill graphs,
     # which target verify never takes; the first goes once all supported SGLangs have it
     # Upstream #48004 changes strided prefill staging, which target verify never takes.
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "6d141f9de947654f",
+    # sgl-project/sglang#39595 passes the FlyDSL prefill metadata in the prefill arm only.
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "590ab7ea97205370",
     # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
     # linear/; the first goes once all supported SGLangs have the move
     "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "2aec3b7168214c1d",
