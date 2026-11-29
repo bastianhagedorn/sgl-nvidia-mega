@@ -76,6 +76,84 @@ class FoldedLayout(unittest.TestCase):
         importlib.reload(verify_binding)
 
 
+class SmallFrontSwitches(unittest.TestCase):
+    def test_front_on_main_small(self):
+        for fold, small_main, expected in (("1", None, True), ("1", "1", True), ("1", "0", False), ("0", None, False),
+                                           ("2", "0", False)):
+            env = dict(os.environ)
+            env.pop("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_MAIN", None)
+            env["SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT"] = fold
+            if small_main is not None:
+                env["SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_MAIN"] = small_main
+            with patch.dict(os.environ, env, clear=True):
+                module = importlib.reload(verify_binding)
+                self.assertIs(module.FRONT_ON_MAIN_SMALL, expected)
+        importlib.reload(verify_binding)
+
+    def test_query_after_score_switch(self):
+        for value, expected in ((None, True), ("1", True), ("0", False)):
+            env = dict(os.environ)
+            env.pop("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_QUERY_LATE", None)
+            if value is not None:
+                env["SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_QUERY_LATE"] = value
+            with patch.dict(os.environ, env, clear=True):
+                self.assertIs(importlib.reload(verify_binding).QUERY_AFTER_SCORE_SMALL, expected)
+        importlib.reload(verify_binding)
+
+    def test_small_front_tma_switch(self):
+        try:
+            from sgl_nvidia_mega.kimi_k31.sm103.dsa import index_front
+        except ImportError as error:  # SGLang missing on this runner
+            self.skipTest(str(error))
+        for value, expected in ((None, 1), ("1", 1), ("0", 0)):
+            env = dict(os.environ)
+            env.pop("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_TMA", None)
+            if value is not None:
+                env["SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_TMA"] = value
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(importlib.reload(index_front).SMALL_LAYOUT, expected)
+        importlib.reload(index_front)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class SmallFrontTmaBitwise(unittest.TestCase):
+    """The TMA-fed SmallIndexFront (layout 1) against the cp.async ring (layout 0): q8, head gates and the stored index
+    keys are bit-identical at 1-32 rows (both run the same m16n8k16 sequence; only the weight feed differs)."""
+
+    def test_layouts_bitwise(self):
+        try:
+            from sgl_nvidia_mega.kimi_k31.sm103.dsa.index_front_s import load
+        except ImportError as error:
+            self.skipTest(str(error))
+        if torch.cuda.get_device_capability() < (10, 0):
+            self.skipTest("SM100+ (TMA tiles, clusters)")
+        mod, dev = load(), torch.device("cuda")
+        for rows in (1, 5, 8, 9, 16, 17, 18, 23, 24, 25, 30, 32):
+            g = torch.Generator(device=dev).manual_seed(rows)
+            projected = (torch.randn(rows, 3840, generator=g, device=dev) * 1.5).to(torch.bfloat16)
+            w_qa = (1 + 0.1 * torch.randn(1536, generator=g, device=dev)).to(torch.bfloat16)
+            wq_b = (torch.randn(4096, 1536, generator=g, device=dev) / 39.0).to(torch.bfloat16)
+            key_w = (1 + 0.1 * torch.randn(128, generator=g, device=dev)).float()
+            key_b = (0.05 * torch.randn(128, generator=g, device=dev)).float()
+            slots = torch.randperm(512, generator=g, device=dev)[:rows].to(torch.int64)
+            slots[::3] = -1
+            outs = []
+            # (layout, poll): the TP-latent poll path (L14) of both layouts reads the same published rows
+            for layout, poll in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                q8 = torch.full((rows, 32, 128), 0x5A, dtype=torch.uint8, device=dev)
+                w = torch.full((rows, 32), float("nan"), device=dev)
+                cache = torch.zeros(8, 64 * 132, dtype=torch.uint8, device=dev)
+                mod.run(
+                    projected, w_qa, wq_b, q8, w, 1e-6, 3488, 3616, key_w, key_b, 1e-6, cache, slots, poll,
+                    10**9 if poll else 0, layout,
+                )
+                outs.append((q8, w.view(torch.int32), cache))
+            torch.cuda.synchronize()
+            for other in outs[1:]:
+                for a, b in zip(outs[0], other):
+                    self.assertTrue(torch.equal(a, b), f"rows={rows}")
+
+
 def _records(packed_rows, *, fold, wk_view=True, gate_view=True, layers=2):
     records = []
     for i in range(layers):
