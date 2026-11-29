@@ -667,6 +667,48 @@ class CorrectorRollout16Parity(unittest.TestCase):
                             self.assertLessEqual(rel, 1e-6)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "the rollout kernels need CUDA")
+class CorrectorRollout16ContextLayout(unittest.TestCase):
+    """GPU: the 16-CTA rollout's restaged context (R13) is an exact permutation of SGLang's
+    [bs, WIN, L, 2 W] window into [bs, L, key / value, H, WIN, HD] with each key row's 16 B
+    chunks XOR-swizzled by row % 8 (values unswizzled); its cos / sin tables carry the same
+    chunk swizzle; the sampler stages it on its forked stream only for the batches it serves."""
+
+    def test_restaged_context_and_tables_are_the_swizzled_permutation(self):
+        from sglang.srt.speculative.domino_corrector import TransformerCorrector
+
+        from sgl_nvidia_mega.kimi_k31.sm103.draft.corrector_cluster import ROLLOUT16_ENV, ClusterRollout
+
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        hidden, width, vocab, pool, slots, bs = 512, 256, 4096, 2048, 4, 3
+        corr = TransformerCorrector(
+            hidden, {"d_model": width, "heads": 4, "layers": 2, "context_window": 256}, 1e-5
+        ).to(dev, torch.bfloat16)
+        proj = nn.Sequential(
+            nn.Linear(hidden + width, 256, bias=False), nn.SiLU(),
+            nn.Linear(256, vocab, bias=False),
+        ).to(dev, torch.bfloat16)
+        tokens = torch.randn((vocab, width), device=dev).to(torch.bfloat16)
+        with patch.dict(os.environ, {ROLLOUT16_ENV: "all"}):
+            ro = ClusterRollout(plan=corr._rollout_plan(slots), corrector=corr, embed_proj=proj,
+                                token_inputs=tokens, slots=slots, pool=pool, sampled=False)
+        ctx = torch.randn((bs, 256, 2, 2 * width), device=dev).to(torch.bfloat16)
+        got = ro.restage_context(ctx)
+        out = torch.empty_like(got)
+        ro.restage_context(ctx, out=out)
+        self.assertTrue(torch.equal(got, out))
+        v = ctx.view(bs, 256, 2, 2, 4, 8, 8).permute(0, 2, 3, 4, 1, 5, 6)  # [bs, L, kv, H, WIN, chunk, 8]
+        rows = torch.arange(256, device=dev)
+        swz = torch.arange(8, device=dev)[None, :] ^ (rows % 8)[:, None]  # stored chunk p holds chunk p ^ (row % 8)
+        keys = v[:, :, 0][:, :, :, rows[:, None], swz]
+        self.assertTrue(torch.equal(got[:, :, 0].reshape(keys.shape), keys))
+        self.assertTrue(torch.equal(got[:, :, 1].reshape(v[:, :, 1].shape), v[:, :, 1]))
+        for table, mine in ((ro.cos, ro.cos16), (ro.sin, ro.sin16)):
+            t = table.view(256, 8, 4)
+            self.assertTrue(torch.equal(mine.view(256, 8, 4), t[rows[:, None], swz]))
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "the pool head's selects need CUDA")
 class PoolSelectNumerics(unittest.TestCase):
     """GPU: a rank's select takes a top K of the max over the slots (ties: the lowest
