@@ -249,6 +249,7 @@ _EARLY_QAG_LOGGED = []
 # MLA query relies on it (PreparedSparseVerifyMla.one_stream); add a version only after checking its kernel.
 LOGITS_RELEASE_AT_EXIT = ("0.2.9",)
 _ONE_STREAM_LOGGED = []
+_PREFETCH_LOGGED = []
 _DIRECT_QAG_LOGGED = []
 _QF_STOCK_CHAIN_LOGGED = []
 
@@ -720,11 +721,13 @@ class PreparedSparseVerifyMla:
         if self.step is not None and self.step.sparse and not self.fused_index:
             self.index_projection.prepare_gate(hidden)
 
-    def index_query(self, projected, slots):
+    def index_query(self, projected, slots, prefetch=None):
         """(FP8 index query [rows, 32, 128], FP32 head weights [rows, 32, 1]) of this step's rows. Under QF it also
         stores the rows' index-K (global write ``slots``, DCP-mapped like stock's store) from the in-projection's
         columns: inside the fused kernel at 1-8 rows (index_q.cuh kQF: the kernel's one-warp-per-row layout serves
-        up to 8 rows), otherwise LayerNorm + the stock store after the stock chain, on the same stream."""
+        up to 8 rows), otherwise LayerNorm + the stock store after the stock chain, on the same stream.
+        ``prefetch``: (page table, score contexts) of the replicated paged logits that follow; the fused kQF kernel
+        pulls those index-K pages into L2 after its PDL wait."""
         if self.qf is None:
             if self.fused_index:
                 return self.index_projection.run(self.hidden, projected)
@@ -739,6 +742,7 @@ class PreparedSparseVerifyMla:
                 self.index_cache,
                 norm,
                 (self.dcp_size, self.dcp_rank),
+                prefetch=prefetch,
             )
         # The stock chain reads the gate at projected[:, gate_col:] (_enable_qf sets it).
         if (
@@ -816,11 +820,27 @@ class PreparedSparseVerifyMla:
         )
         s = stream(b.device)
         main = torch.cuda.current_stream(b.device)
+        split_step = self.selection.split is not None and step.split
         if (
             self.index_q_on_main
         ):  # on main, right after the in-projection and ahead of the MLA query
-            iq, gates = self.index_query(projected, slots)
-        split_step = self.selection.split is not None and step.split
+            # The replicated logits read every index-K page of the context from HBM; index_q pulls them into
+            # L2 first (not under DCP or a split step: those score only this rank's pages).
+            prefetch = None if dcp or split_step else (block_table, step.score_contexts)
+            if (
+                prefetch is not None
+                and self.qf is not None
+                and self.fused_index
+                and not _PREFETCH_LOGGED
+            ):
+                _PREFETCH_LOGGED.append(
+                    True
+                )  # use-time line (capture or eager), once per process
+                logger.info(
+                    "NVIDIA megakernel: sparse verify index-K L2 prefetch in index_q engaged (rows=%d)",
+                    rows,
+                )
+            iq, gates = self.index_query(projected, slots, prefetch)
         if self.one_stream_off is None and self.qf is not None:
             self._log_one_stream(rows, split_step)
             if split_step:  # the forward's split prepare ran on the index stream: join it once per forward
