@@ -1155,12 +1155,17 @@ MAX_BS16 = 7
 # uniform: decode-only A/B vs v12mk-r2 (golden AL, b4a953f1) K7 b1 -0.054, b2 -0.149,
 # b4 -0.054 ms; K4 b1 -0.063, b2 -0.036, b4 +0.059 ms. K5 (5 slots) from the v13mk 2 x 2
 # screening A/B (69befac4, golden AL, 2 lanes): b1 -0.017, b2 -0.060, b3 +0.039, b4 -0.112 ms.
+# K5 and K7 now run it at every batch up to MAX_BS16 (R12 draft coverage): the kernel is
+# the same and proposes R4-F's tokens; in isolation it saves ~75 us (K5) / ~100 us (K7) a
+# round at every batch of one wave (b1-b7), and b3's in-engine +0.039 ms was inside its
+# lanes' spread (-0.039, +0.116). K5 b3 is 27 % of c64 1P5D's decode busy time and b5-b7
+# carry the c96 band.
 # Static and keyed only on the slot count and the graph's batch size: deterministic, the
 # same on every rank, and fixed at capture.
 ROLLOUT16_BATCHES = {
     4: (1, 2),
-    5: (1, 2, 4),
-    7: (1, 2, 3, 4),
+    5: (1, 2, 3, 4, 5, 6, 7),
+    7: (1, 2, 3, 4, 5, 6, 7),
 }
 # A/B switch: "0" R4-F everywhere, "all" the 16-CTA kernel at every batch <= MAX_BS16
 # (b4a953f1's dispatch), or a table "K:b,b-b;K:..." replacing ROLLOUT16_BATCHES.
