@@ -92,13 +92,21 @@ class _Stream:
 class _Head:
     """A CorrectorPoolHead stand-in that records its calls."""
 
-    def __init__(self, log, serves=True, bs=2, slots=4):
-        self.log, self._serves = log, serves
+    def __init__(self, log, serves=True, bs=2, slots=4, pool=False):
+        self.log, self._serves, self._pool = log, serves, pool
         self.weight = torch.zeros(16, 64, dtype=torch.bfloat16)
         self.shape = (bs, slots)
 
     def serves(self, rows):
         return self._serves
+
+    def serves_pool(self, rows):
+        return self._serves and self._pool
+
+    def run_pool(self, block_hidden):
+        self.log.append(("run_pool", tuple(block_hidden.shape)))
+        bs, slots = self.shape
+        return torch.zeros(bs, slots, 8, dtype=torch.bfloat16), torch.zeros(bs, 8, dtype=torch.int64)
 
     def logits(self, block_hidden):
         self.log.append(("logits", tuple(block_hidden.shape)))
@@ -133,10 +141,10 @@ class HeadOrderInTheDraftGraph(unittest.TestCase):
             ),
         )
 
-    def _run(self, mode, serves=True):
+    def _run(self, mode, serves=True, pool=False):
         log = []
         sampler, _, _ = self.mod.build_corrector_sampler(lambda max_bs: self.stock, graph_bs=[1, 2])
-        sampler._head = _Head(log, serves=serves)
+        sampler._head = _Head(log, serves=serves, pool=pool)
         sampler._rollout = types.SimpleNamespace(run=lambda **kw: log.append(("rollout",)))
         main = _Stream("main", log)
         sampler._proj_stream = _Stream("proj", log)
@@ -162,6 +170,17 @@ class HeadOrderInTheDraftGraph(unittest.TestCase):
             [("logits", (10, 64)), ("wait", "proj", "main"), ("project", 2),
              ("select", (2, 4, 16)), ("rollout",)],
         )
+
+    def test_the_one_launch_pool_forks_the_projections_beside_the_gemm(self):
+        log = self._run("splitk", pool=True)
+        self.assertEqual(
+            log, [("wait", "proj", "main"), ("project", 2), ("run_pool", (10, 64)), ("rollout",)]
+        )
+
+    def test_the_one_launch_pool_needs_the_split_k_mode(self):
+        log = self._run("fork", pool=True)
+        self.assertNotIn(("run_pool", (10, 64)), log)
+        self.assertEqual(log[-2:], [("select", (2, 4, 16)), ("rollout",)])
 
     def test_fork_keeps_cublas_and_forks_after_it(self):
         log = self._run("fork")
@@ -240,3 +259,33 @@ class WindowCore(unittest.TestCase):
     def test_the_switch_keeps_the_attention_module(self):
         log, _ = self._core(True, enabled=False)
         self.assertEqual(log, [("module", False)])
+
+
+# ---- the one-launch candidate pool (sm103/draft/pool_head.py)
+
+
+def test_the_pool_kernel_serves_the_k31_tp8_and_tp16_heads():
+    from sgl_nvidia_mega.kimi_k31.sm103.draft import pool_head
+
+    for slots in (3, 4, 5, 7):
+        assert pool_head.refusals(world=8, slots=slots, k=2048, pool=2048, shard=20480, num_org=20480) == []
+        assert pool_head.refusals(world=16, slots=slots, k=2048, pool=2048, shard=10240, num_org=10240) == []
+
+
+@pytest.mark.parametrize(
+    "kw, reason",
+    [
+        (dict(slots=16), "draft slots"),
+        (dict(k=2000), "candidates per rank"),
+        (dict(shard=20488), "a shard of 20488 columns"),
+        (dict(num_org=1024), "valid columns"),
+        (dict(pool=0), "a pool of 0"),
+        (dict(world=32, shard=5120, num_org=5120), "threads per CTA"),
+    ],
+)
+def test_the_pool_kernel_refusals(kw, reason):
+    from sgl_nvidia_mega.kimi_k31.sm103.draft import pool_head
+
+    args = dict(world=8, slots=5, k=2048, pool=2048, shard=20480, num_org=20480)
+    args.update(kw)
+    assert any(reason in r for r in pool_head.refusals(**args)), pool_head.refusals(**args)
