@@ -91,6 +91,73 @@ __device__ __forceinline__ float warp_max(float v) {
   return v;
 }
 
+// TP-sharded MLA latent (sm103/k3/gemm/latent_push.py): the q_a columns of the projected row arrive from every TP
+// rank's projection epilogue as multicast 16 B chunks into a sentinel-armed box (a 32-bit word 0x80000000 is
+// unpublished: a pushed BF16 pair never carries -0). kPoll reads them volatile and re-polls a pending chunk; a peer
+// that never publishes faults (trap) after deadline_ns (> 0). Without kPoll the loads are the plain ones.
+__device__ __forceinline__ uint4 ld_volatile_v4(const uint4* p) {
+  uint4 v;
+  asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p)
+               : "memory");
+  return v;
+}
+__device__ __forceinline__ bool latent_pending(const uint4& v) {
+  constexpr uint32_t kSentinel = 0x80000000u;
+  return v.x == kSentinel || v.y == kSentinel || v.z == kSentinel || v.w == kSentinel;
+}
+__device__ __forceinline__ int64_t global_timer_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;\n" : "=l"(t));
+  return static_cast<int64_t>(t);
+}
+// Rows base + warp + 8 h (h < kRows) of the projected q_a, kChunks 16 B chunks per lane (rows past ``rows``: zero).
+template <bool kPoll, int kRows, int kChunks>
+__device__ __forceinline__ void load_qa_rows(uint4 (&xa)[kRows][kChunks], const __nv_bfloat16* projected,
+                                             int64_t pitch, int rows, int base, int warp, int lane,
+                                             int64_t deadline_ns) {
+#pragma unroll
+  for (int h = 0; h < kRows; ++h) {
+    const int r = base + warp + h * 8;
+    const uint4* src = reinterpret_cast<const uint4*>(projected + static_cast<int64_t>(r) * pitch);
+#pragma unroll
+    for (int i = 0; i < kChunks; ++i) {
+      if constexpr (kPoll)
+        xa[h][i] = r < rows ? ld_volatile_v4(src + i * 32 + lane) : make_uint4(0, 0, 0, 0);
+      else
+        xa[h][i] = r < rows ? src[i * 32 + lane] : make_uint4(0, 0, 0, 0);
+    }
+  }
+  if constexpr (kPoll) {
+    static_assert(kRows * kChunks <= 32, "pending mask");
+    int64_t start = 0;
+    while (true) {
+      uint32_t pending = 0;
+#pragma unroll
+      for (int h = 0; h < kRows; ++h)
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i)
+          pending |= static_cast<uint32_t>(latent_pending(xa[h][i])) << (h * kChunks + i);
+      if (!pending) break;
+      if (start == 0) {
+        start = global_timer_ns();
+      } else if (deadline_ns > 0 && global_timer_ns() - start > deadline_ns) {
+        printf("k31 index front: TP latent chunks never arrived (block %d thread %d)\n", blockIdx.x, threadIdx.x);
+        __trap();
+      }
+#pragma unroll
+      for (int h = 0; h < kRows; ++h) {
+        const uint4* src =
+            reinterpret_cast<const uint4*>(projected + static_cast<int64_t>(base + warp + h * 8) * pitch);
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i)
+          if (pending >> (h * kChunks + i) & 1) xa[h][i] = ld_volatile_v4(src + i * 32 + lane);
+      }
+    }
+  }
+}
+
 struct Params {
   const __nv_bfloat16* projected;  // [rows, pitch]: q_a [0, 1536), key [key_col, +128), gate [gate_col, +32)
   const __nv_bfloat16* w_qa;       // [1536] q_a RMSNorm weight
@@ -104,6 +171,7 @@ struct Params {
   int64_t pitch, key_col, gate_col, page_stride;
   int rows;
   float eps, key_eps;
+  int64_t deadline_ns;  // kPoll: a latent wait longer than this faults
 };
 
 // One warp: LayerNorm + FP8 quantization of row ``row``'s index key and its store at ``slot`` (stock
@@ -172,7 +240,7 @@ __device__ __forceinline__ void issue_chunk(Smem& s, const Params& p, int row0, 
   }
 }
 
-template <int kN>  // 8-row blocks of verify rows (1-4)
+template <int kN, bool kPoll>  // 8-row blocks of verify rows (1-4); kPoll: load_qa_rows
 __global__ void __launch_bounds__(kThreads, 1) index_front_s_kernel(const __grid_constant__ Params p) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   Smem& s = *reinterpret_cast<Smem*>(smem_raw);
@@ -206,13 +274,7 @@ __global__ void __launch_bounds__(kThreads, 1) index_front_s_kernel(const __grid
   // Normalize the verify rows into SMEM: warp w owns rows w, w + 8, w + 16, w + 24.
   constexpr int kQaChunks = kLora / 8 / 32;  // 16-B pieces per lane and row
   uint4 xa[kN][kQaChunks];
-#pragma unroll
-  for (int h = 0; h < kN; ++h) {
-    const int r = warp + h * 8;
-    const uint4* src = reinterpret_cast<const uint4*>(p.projected + static_cast<int64_t>(r) * p.pitch);
-#pragma unroll
-    for (int i = 0; i < kQaChunks; ++i) xa[h][i] = r < p.rows ? src[i * 32 + lane] : make_uint4(0, 0, 0, 0);
-  }
+  load_qa_rows<kPoll>(xa, p.projected, p.pitch, p.rows, 0, warp, lane, p.deadline_ns);
   cp_async_wait_ring();  // group 0: w_qa (and chunk 0)
   __syncthreads();
 #pragma unroll
@@ -333,7 +395,7 @@ struct Binding {
                   const tvm::ffi::TensorView wq_b, const tvm::ffi::TensorView q8, const tvm::ffi::TensorView w,
                   const double eps, const int64_t key_col, const int64_t gate_col, const tvm::ffi::TensorView key_w,
                   const tvm::ffi::TensorView key_b, const double key_eps, const tvm::ffi::TensorView cache,
-                  const tvm::ffi::TensorView slots) {
+                  const tvm::ffi::TensorView slots, const int64_t poll, const int64_t deadline_ns) {
     using namespace sglang::host;
     const int64_t rows = projected.size(0);
     RuntimeCheck(rows >= 1 && rows <= kMaxRows, "small index front serves 1-32 rows");
@@ -364,7 +426,8 @@ struct Binding {
              page_stride,
              static_cast<int>(rows),
              static_cast<float>(eps),
-             static_cast<float>(key_eps)};
+             static_cast<float>(key_eps),
+             deadline_ns};
     const size_t bytes = sizeof(Smem);
     const int n = static_cast<int>((rows + 7) / 8);
     auto go = [&](auto kernel) {
@@ -372,10 +435,17 @@ struct Binding {
       LaunchKernel(kHeads * kSplit, kThreads, projected.device(), bytes)
           .config({.use_pdl = true, .cluster_dim = dim3(kSplit, 1, 1)})(kernel, p);
     };
-    if (n == 1) go(index_front_s_kernel<1>);
-    else if (n == 2) go(index_front_s_kernel<2>);
-    else if (n == 3) go(index_front_s_kernel<3>);
-    else go(index_front_s_kernel<4>);
+    if (poll) {
+      if (n == 1) go(index_front_s_kernel<1, true>);
+      else if (n == 2) go(index_front_s_kernel<2, true>);
+      else if (n == 3) go(index_front_s_kernel<3, true>);
+      else go(index_front_s_kernel<4, true>);
+    } else {
+      if (n == 1) go(index_front_s_kernel<1, false>);
+      else if (n == 2) go(index_front_s_kernel<2, false>);
+      else if (n == 3) go(index_front_s_kernel<3, false>);
+      else go(index_front_s_kernel<4, false>);
+    }
   }
 };
 
