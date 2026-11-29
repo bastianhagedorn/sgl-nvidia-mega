@@ -15,6 +15,9 @@ rollout replaced inside the draft graph:
 * the whole block's rollout in one CuTe launch (one 8-CTA cluster per request) instead
   of ~30 launches per slot.
 
+Where the head's one-launch selection serves (``CorrectorPoolHead.run_pool``), the corrector's two
+input projections fork beside its lm_head GEMM rather than after it.
+
 Inside the draft graph the rollout's inputs that do not depend on the draft layers (the
 block anchors, the corrector's context window and its validity, each slot's Exp(1)
 noise) are staged on a forked stream from the graph's head (``capture_head_hook``), so
@@ -300,12 +303,25 @@ class MegakernelCorrectorDraftSampler:
         staged, self._staged_bs = self._staged_bs == bs, None
         if not staged:
             self._stage(forward_batch, bs)
-        head, local = self._head, None
-        if head is not None and main is not None and HEAD_MODE in ("splitk", "fork"):
+        head, local, pooled = self._head, None, None
+        block_hidden = out.hidden_states
+        if (
+            head is not None
+            and main is not None
+            and HEAD_MODE == "splitk"
+            and block_hidden.is_contiguous()
+            and head.serves_pool(int(block_hidden.shape[0]))
+        ):
+            # The pool's selection is one launch after the lm_head GEMM, so the projections
+            # run beside the GEMM instead (after it they would be the round's tail).
+            self._proj_stream.wait_stream(main)
+            with torch.cuda.stream(self._proj_stream):
+                self._project(hidden, bs)
+            pooled = head.run_pool(block_hidden)
+        elif head is not None and main is not None and HEAD_MODE in ("splitk", "fork"):
             # The weight-bound lm_head GEMM first, alone on the GPU; the projections
             # then run beside the pool's selections and its all-gather (latency-bound,
             # 8-CTA clusters).
-            block_hidden = out.hidden_states
             if (
                 HEAD_MODE == "splitk"
                 and block_hidden.is_contiguous()
@@ -316,15 +332,17 @@ class MegakernelCorrectorDraftSampler:
                 local = F.linear(hidden.reshape(bs * slots, -1), head.weight).view(
                     bs, slots, -1
                 )
-        if main is not None:
+        if pooled is None and main is not None:
             # The projections beside the candidate-pool head (after its GEMM when
             # ``local`` is computed).
             self._proj_stream.wait_stream(main)
             with torch.cuda.stream(self._proj_stream):
                 self._project(hidden, bs)
-        else:
+        elif pooled is None:
             self._project(hidden, bs)
-        if local is not None:
+        if pooled is not None:
+            unary_scores, candidate_ids = pooled
+        elif local is not None:
             unary_scores, candidate_ids = head.select(local)
         elif head is not None:
             unary_scores, candidate_ids = head(hidden)
