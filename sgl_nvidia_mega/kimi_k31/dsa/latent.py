@@ -13,7 +13,6 @@ unaffected. Bitwise: the same split-K GEMM per column (see latent_push)."""
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 
@@ -28,13 +27,11 @@ from ..sm103.k3.gemm.latent_push import (
 
 logger = logging.getLogger(__name__)
 
-# Development A/B switch: "0" keeps the replicated folded projection (no box, no polled readers).
-LATENT_AG = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_MLA_LATENT_AG", "1") != "0"
 # Verify widths (rows) up to which the projection is TP-sharded. GB300 TP8 chain microbenchmark (24 MLA layers, the
 # projection then the index front beside the MLA query, us per layer, replicated -> sharded; 8 x GB300, ARIA 02921b57):
 # 5-8 rows -2.8..-2.9, 10-16 rows -0.5..-0.9, 18-24 rows +0.0..-0.1, 30-32 rows +0.4..+0.6 (the projection itself saves
-# 3.4-4.5 us at every width; above 16 rows the readers' wait for the last peer's tile eats it). A/B knob.
-LATENT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_MLA_LATENT_AG_ROWS", "16"))
+# 3.4-4.5 us at every width; above 16 rows the readers' wait for the last peer's tile eats it).
+LATENT_MAX_ROWS = 16
 
 
 class LatentBox:
@@ -78,8 +75,6 @@ def latent_reasons(tp, dcp_box, folded, widths, tactics, pitch, mla_layers):
     reasons = []
     if mla_layers % PARITIES:
         reasons.append(f"{mla_layers} MLA layers (the box's parity rotation needs a multiple of {PARITIES})")
-    if not LATENT_AG:
-        reasons.append("SGLANG_NVIDIA_MEGAKERNEL_MLA_LATENT_AG=0")
     if dcp_box is None:
         reasons.append("no DCP q mailbox (its MLA query is the latent's polling reader)")
     if not folded:
@@ -174,7 +169,6 @@ def install(resources, box, parity_of, widths, tp, rank, deadline_ns=0):
 
 
 __all__ = [
-    "LATENT_AG",
     "LATENT_MAX_ROWS",
     "LATENT_CHUNKS",
     "LatentBox",

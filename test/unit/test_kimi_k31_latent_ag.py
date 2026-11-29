@@ -5,11 +5,9 @@ The GPU checks (bitwise columns against the replicated folded projection at ever
 late peer, the polled readers against the plain ones) need 8 GB300 GPUs over NVLink multicast: ARIA 02921b57
 bench/latent_dev.py."""
 
-import os
 import sys
 import types
 import unittest
-import unittest.mock
 from pathlib import Path
 
 import torch
@@ -66,24 +64,17 @@ class Reasons(unittest.TestCase):
         return latent.latent_reasons(**args)
 
     def test_served(self):
-        with unittest.mock.patch.object(latent, "LATENT_AG", True):
-            self.assertEqual(self.reasons(), [])
+        self.assertEqual(self.reasons(), [])
 
     def test_each_reason(self):
-        with unittest.mock.patch.object(latent, "LATENT_AG", True):
-            self.assertTrue(any("mailbox" in r for r in self.reasons(dcp_box=None)))
-            self.assertTrue(any("folded" in r for r in self.reasons(folded=False)))
-            self.assertTrue(any("MLA layers" in r for r in self.reasons(mla_layers=25)))
-            self.assertTrue(any("rows" in r for r in self.reasons(pitch=3648 + 1)))
-            self.assertTrue(any("M-tile" in r for r in self.reasons(widths={40}, tactics={40: (128, 40, 2, 8)})))
+        self.assertTrue(any("mailbox" in r for r in self.reasons(dcp_box=None)))
+        self.assertTrue(any("folded" in r for r in self.reasons(folded=False)))
+        self.assertTrue(any("MLA layers" in r for r in self.reasons(mla_layers=25)))
+        self.assertTrue(any("rows" in r for r in self.reasons(pitch=3648 + 1)))
+        self.assertTrue(any("M-tile" in r for r in self.reasons(widths={40}, tactics={40: (128, 40, 2, 8)})))
 
-    def test_switch_off(self):
-        with unittest.mock.patch.object(latent, "LATENT_AG", False):
-            self.assertTrue(any("LATENT_AG" in r for r in self.reasons()))
-
-    def test_default_row_cap(self):
-        if "SGLANG_NVIDIA_MEGAKERNEL_MLA_LATENT_AG_ROWS" not in os.environ:
-            self.assertEqual(latent.LATENT_MAX_ROWS, 16)
+    def test_row_cap(self):
+        self.assertEqual(latent.LATENT_MAX_ROWS, 16)
 
 
 @unittest.skipIf(latent is None, f"dsa.latent unavailable: {LATENT_SKIP}")
