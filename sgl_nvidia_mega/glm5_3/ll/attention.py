@@ -67,6 +67,8 @@ SGLANG_READS = {
     "srt/utils/async_probe.py": ("maybe_detect_oob",),
     "srt/layers/layernorm.py": (
         "RMSNorm",
+        # the indexer's k_norm type, checked before the 16-row prologue engages
+        "LayerNorm",
         "variance_epsilon",
         "variance_size_override",
         "cast_x_before_out_mul",

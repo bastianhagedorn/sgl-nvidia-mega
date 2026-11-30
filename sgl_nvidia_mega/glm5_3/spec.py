@@ -35,9 +35,9 @@ Stated limits of this spec:
 from __future__ import annotations
 
 import importlib.util
+import sys
 
 try:
-    from sglang.kernels.plugin_kernels.nvidia import spec as _host_spec
     from sglang.kernels.plugin_kernels.nvidia.spec import (
         Feature,
         MegakernelSpec,
@@ -45,8 +45,9 @@ try:
         NumericsKind,
         Requirements,
     )
+
+    _HOST_SPEC = "sglang.kernels.plugin_kernels.nvidia.spec"
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels import spec as _host_spec
     from sglang.srt.megakernels.spec import (
         Feature,
         MegakernelSpec,
@@ -54,6 +55,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         NumericsKind,
         Requirements,
     )
+
+    _HOST_SPEC = "sglang.srt.megakernels.spec"
 
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE, ll
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS
@@ -145,7 +148,7 @@ ARCHITECTURE = "GlmMoeDsaForCausalLM"
 # The SGLang megakernel contract this spec is written against: API 3 changed only
 # verify sampling penalties (VerifyPenaltiesView), which GB300 steps do not read and
 # sm107 checks via getattr, so API 2 hosts remain compatible alongside API 3 (main).
-API_VERSION = 3 if hasattr(_host_spec, "VerifyPenaltiesView") else 2
+API_VERSION = 3 if hasattr(sys.modules[_HOST_SPEC], "VerifyPenaltiesView") else 2
 
 # The co-resident cooperative grid the served kernels need at one CTA per SM: the
 # 9-16-row MoE fold hop (sm103/hop/moe_fold.py, MoeFoldArBsum) launches rows x CLUSTER
