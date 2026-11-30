@@ -78,6 +78,16 @@ class _Event:
         self.log.add(f"record {self.name}")
 
 
+class _SplitLocal:
+    """dsa.split.LocalIndexer's join: the one-stream split step orders main after the forward's prepare."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def join(self, step, stream):
+        self.log.events.append(f"{stream.name}:wait split prepare")
+
+
 class _Rows:
     """Stands in for a tensor: slicing and view return itself, shape[0] is the row count."""
 
@@ -216,11 +226,11 @@ def _schedule(
         # the rows-8 packed writer sets it; under QF nothing does (no writer GEMM)
         packed_index_gate=fused and not qf,
         selection=types.SimpleNamespace(
-            run=selection_run, split="split" if split_step else None
+            run=selection_run, split=(_SplitLocal(log), "merge") if split_step else None
         ),
         one_stream_off=None if one_stream else "a cause",
         late_queries={(rows, 1): lambda *a: log.add("mla_query late")},
-        _log_one_stream=lambda rows: None,
+        _log_one_stream=lambda rows, split=False: None,
         index_cache=None,
         _q_gathered=_Event(log, "gathered"),
         _scored=_Event(log, "scored"),
@@ -749,6 +759,8 @@ def _split_build(*, topk, context=1 << 20, dcp=1, usable=True):
     split.LocalIndexer = lambda device, **kw: ("local", kw["requests"])
 
     class Merge:
+        cand_k = 384  # the local candidates' width
+
         def __init__(self, group, rows):
             pass
 
@@ -966,7 +978,8 @@ if __name__ == "__main__":
 
 class K31OneStreamSchedule(unittest.TestCase):
     """At <= 8 rows under QF on DCP1 the whole sparse step runs on main, the top-k releasing at entry and
-    the MLA query waiting late; anything else keeps the two-stream schedule."""
+    the MLA query waiting late; a context-split step too (main joins the forward's split prepare, then the
+    local logits, candidates and the merge releasing at entry); anything else keeps the two-stream schedule."""
 
     def test_one_stream_order_and_no_side_stream(self):
         calls = {}
@@ -994,11 +1007,29 @@ class K31OneStreamSchedule(unittest.TestCase):
         )
         self.assertFalse([e for e in ev if not e.startswith("main:")])
 
-    def test_two_streams_without_qf_on_a_split_step_or_with_a_cause(self):
+    def test_split_step_on_one_stream_joins_the_prepare_first(self):
+        ev, _ = _schedule(
+            fused=True, dcp=False, qf=True, one_stream=True, split_step=True
+        )
+        self.assertEqual(
+            ev,
+            [
+                "main:index_query",
+                "main:index_k_store",
+                "main:wait split prepare",
+                "main:logits",
+                "main:topk releasing at entry",
+                "main:mla_query late",
+                "main:core",
+                "main:fold",
+            ],
+        )
+
+    def test_two_streams_without_qf_or_with_a_cause(self):
         for kwargs in (
             dict(qf=False, one_stream=True),
-            dict(qf=True, one_stream=True, split_step=True),
             dict(qf=True, one_stream=False),
+            dict(qf=True, one_stream=False, split_step=True),
         ):
             ev = _schedule(fused=True, dcp=False, **kwargs)
             ev = ev[0] if kwargs["qf"] else ev
