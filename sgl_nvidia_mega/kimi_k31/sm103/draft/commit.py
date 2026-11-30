@@ -46,6 +46,8 @@ import torch
 from cutlass import Float32, Int32, Int64
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..k3.common.host import dynamic_view, fake, stream
 from ..k3.common.primitives import (
     add_rn,
@@ -433,6 +435,7 @@ class KdaCommit:
 
 
 @cache
+@compile_factory
 def compile_kda_commit(
     layers, heads, k_heads, dim, ring, conv_elems, track_interval, record_bytes=2
 ):
@@ -451,7 +454,7 @@ def compile_kda_commit(
     kernel = KdaCommit(
         layers, heads, k_heads, dim, ring, conv_elems, track_interval, record_bytes
     )
-    return cute.compile(kernel, *args, make_fake_stream())
+    return cached_compile(kernel, *args, make_fake_stream())
 
 
 def kda_commit_serves(rawk, rawv, window):

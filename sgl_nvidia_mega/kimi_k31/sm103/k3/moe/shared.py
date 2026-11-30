@@ -30,6 +30,8 @@ import torch
 from cutlass import Constexpr, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..common.host import fake, tensor_maps
 from ..common.policy import batch_table
 from ..common.primitives import (
@@ -686,6 +688,7 @@ class SharedDown(SharedBase):
 
 
 @functools.cache
+@compile_factory
 def compile_shared(tp, batch, device, gate=False, front=None):
     """Arguments: x, ``weight_maps``, h, counters, RS peers, parity, rank, capacity,
     beta, linear beta. ``gate``: the split variant's gate/up + SiTU half; ``front``
@@ -701,7 +704,7 @@ def compile_shared(tp, batch, device, gate=False, front=None):
     ring = 80 * 1024 if front is None else FRONT_RING[tp]
     kernel = SharedUmma(tp, batch, ring, gate, front)
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args, make_fake_stream())
+        return cached_compile(kernel, *args, make_fake_stream())
 
 
 # SharedDown launch shapes. Persistent: one CTA per SM the routed experts' grid leaves
@@ -727,6 +730,7 @@ def down_shape(tp, batch, sms, verify=False):
 
 
 @functools.cache
+@compile_factory
 def compile_down(tp, batch, device, sms, *, ctas=None, budget=None, verify=False):
     """Arguments: h, ``weight_maps``, RS peers, parity, rank, capacity.
 
@@ -741,7 +745,7 @@ def compile_down(tp, batch, device, sms, *, ctas=None, budget=None, verify=False
     budget = shape[1] if budget is None else budget
     kernel = SharedDown(tp, batch, ctas, budget)
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args, make_fake_stream())
+        return cached_compile(kernel, *args, make_fake_stream())
 
 
 def scratch(device):

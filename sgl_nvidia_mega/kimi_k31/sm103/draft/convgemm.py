@@ -38,6 +38,11 @@ from cutlass import Float32
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.runtime import make_fake_tensor
 
+from sgl_nvidia_mega.common.cute_cache import (
+    cached_experimental_compile,
+    compile_factory,
+)
+
 from ..k3.common.host import architecture
 from ..k3.common.host import stream as current_stream
 from ..k3.common.primitives import (
@@ -311,6 +316,7 @@ class ConvSplitKGemm(SplitKGemm):
 
 
 @cache
+@compile_factory
 def compile_conv_projection(tactic, arch, early_trigger=False, block=BLOCK, form=0):
     def fake(leading, dtype=cutlass.BFloat16):
         shape = tuple(cute.sym_int() for _ in range(3))
@@ -322,7 +328,7 @@ def compile_conv_projection(tactic, arch, early_trigger=False, block=BLOCK, form
     )
     y = fake(0)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), fake(1, cutlass.Float32), fake(1))
-    return cute.experimental.compile(
+    return cached_experimental_compile(
         kernel, *args, _fake_stream(), options=f"--gpu-arch={arch}"
     )
 
