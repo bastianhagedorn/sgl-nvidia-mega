@@ -1376,8 +1376,10 @@ class K31DFlashRuntime:
                 logits_output.next_token_logits = None
                 after_sample()
             else:
-                # SGLang's round adjusts gathered logits before its greedy argmax.
-                if sampling_info is not None:
+                # SGLang's round adjusts gathered logits before its greedy argmax. A
+                # prewarm round has no batch, and its rehearsal sampling info has no
+                # stage that edits logits.
+                if sampling_info is not None and batch is not None:
                     pipeline = self._target_worker.model_runner.sampling_pipeline
                     pipeline.plan_verify(batch, watermark_full_mask=False).adjust(
                         shard, draft_tokens
@@ -1427,10 +1429,11 @@ class K31DFlashRuntime:
             if deferred:
                 shard = target_lp.finish_deferred_gather(shard)
                 logits_output.next_token_logits = shard
-            pipeline = self._target_worker.model_runner.sampling_pipeline
-            pipeline.plan_verify(batch, watermark_full_mask=False).adjust(
-                shard, draft_tokens
-            )
+            if batch is not None:  # a prewarm round: see the greedy branch above
+                pipeline = self._target_worker.model_runner.sampling_pipeline
+                pipeline.plan_verify(batch, watermark_full_mask=False).adjust(
+                    shard, draft_tokens
+                )
             topp = self._topp_accept
             if topp is not None and topp.serves(
                 sampling_info, shard, selector_candidate_ids, selector_q_rows, bs=bs
