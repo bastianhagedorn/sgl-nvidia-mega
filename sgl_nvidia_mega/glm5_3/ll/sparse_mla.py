@@ -49,8 +49,8 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_default
 from sgl_nvidia_mega.glm5_3.registry import Candidate, Decline
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {

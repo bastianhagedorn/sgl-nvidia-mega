@@ -16,7 +16,8 @@ import weakref
 from typing import Dict, List, Optional
 
 import torch
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
+
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_on
 
 logger = logging.getLogger(__name__)
 

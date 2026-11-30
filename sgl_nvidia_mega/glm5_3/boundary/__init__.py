@@ -37,8 +37,8 @@ import torch
 from sgl_nvidia_mega.glm5_3 import HIDDEN, TP_SIZE
 from sgl_nvidia_mega.glm5_3.attention.step import StepContext
 from sgl_nvidia_mega.glm5_3.boundary.boundaries import HopSteps
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_on
 from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 logger = logging.getLogger(__name__)
 

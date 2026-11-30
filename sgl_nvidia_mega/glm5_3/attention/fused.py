@@ -38,8 +38,8 @@ from sgl_nvidia_mega.glm5_3.attention.step import (
     pad_topk_indices,
     rope_style_reasons,
 )
-from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached, cu_stream
 from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
+from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached, cu_stream
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {

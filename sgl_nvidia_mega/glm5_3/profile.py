@@ -17,10 +17,10 @@ from dataclasses import dataclass, replace
 from typing import Any, List, Optional, Tuple
 
 from sgl_nvidia_mega.glm5_3 import TP_SIZE, targets
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_on
 from sgl_nvidia_mega.glm5_3.ll.target import Target
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS as PLAN_MAX_ROWS
 from sgl_nvidia_mega.glm5_3.plan import SERVED_TOKENS_PER_REQUEST
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {

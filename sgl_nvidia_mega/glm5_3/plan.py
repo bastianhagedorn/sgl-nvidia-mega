@@ -17,7 +17,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
+
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_on
 
 # Verify rows a request: MTP / EAGLE with top-1 drafts verifies speculative_num_steps
 # draft tokens + 1 (SGLang's speculative_num_draft_tokens). Unlock K=3..7 (4..8 draft tokens)

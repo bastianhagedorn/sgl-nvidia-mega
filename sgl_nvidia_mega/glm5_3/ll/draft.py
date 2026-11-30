@@ -32,8 +32,8 @@ from typing import Optional
 
 import torch
 
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_on
 from sgl_nvidia_mega.glm5_3.registry import Candidate
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {

@@ -40,10 +40,10 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 
 from sgl_nvidia_mega.glm5_3.boundary.boundaries import HopSteps
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_default
 from sgl_nvidia_mega.glm5_3.ll import transport
 from sgl_nvidia_mega.glm5_3.ll.transport import Launch
 from sgl_nvidia_mega.glm5_3.registry import Candidate, Decline, DeclinedFamily
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("get_tp_group", "device_group", "cpu_group"),

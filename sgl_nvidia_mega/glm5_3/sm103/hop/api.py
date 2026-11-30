@@ -37,6 +37,8 @@ import torch
 from cuda.bindings import driver as cu
 from cutlass import Float32, Int32, Int64
 
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_on
+
 from .. import launch as L
 from .allreduce_norm import AllreduceNormHop
 from .constants import CONSUMER_THREADS, ELEMS_PER_CTA, HIDDEN, O_PROJ_IN, WORLD
@@ -49,7 +51,6 @@ from .moe_fold import (
 from .o_proj import ROUTER_K, OProjArConsume, OProjArProduce, router_partial_bytes
 from .o_proj_rc import OProjArProduceRc
 from .transport import ErrorRecord, HopMailbox
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 MIN_PTX_ISA = (9, 2)
 # The split fold serves 1..7 rows (dynamically checked via _split_rows() cooperative

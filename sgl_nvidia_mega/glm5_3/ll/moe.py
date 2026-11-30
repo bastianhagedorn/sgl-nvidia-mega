@@ -42,10 +42,10 @@ from typing import Any, Dict, Optional
 
 import torch
 
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 from sgl_nvidia_mega.glm5_3.ll.hops import DeferredFinalize, DeferredFp32, Nvfp4Input
 from sgl_nvidia_mega.glm5_3.moe.step import MlpSteps
 from sgl_nvidia_mega.glm5_3.registry import Candidate, Decline, DeclinedFamily
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 SGLANG_READS = {
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py": (

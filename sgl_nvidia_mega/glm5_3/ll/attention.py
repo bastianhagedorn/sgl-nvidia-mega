@@ -47,9 +47,9 @@ from sgl_nvidia_mega.glm5_3.attention.step import (
     PrologueOut,
     StepContext,
 )
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 from sgl_nvidia_mega.glm5_3.ll import jit, norm_backend
 from sgl_nvidia_mega.glm5_3.registry import Candidate
-from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -966,6 +966,7 @@ class AttentionFamily:
         ):
             return
         import dataclasses
+
         import cutlass.cute as cute
         from sglang.srt.layers.layernorm import LayerNorm
 
