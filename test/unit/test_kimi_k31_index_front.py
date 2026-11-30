@@ -71,8 +71,15 @@ class FoldedLayout(unittest.TestCase):
                 env["SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT"] = value
             with patch.dict(os.environ, env, clear=True):
                 module = importlib.reload(verify_binding)
-                self.assertIs(module.FOLD_INDEX_PROJECTION, expected)
+                self.assertIs(module.INDEX_FRONT, expected)
                 self.assertIs(module.FRONT_ON_MAIN, main)
+                # The host folds only under DCP; DCP1 packs the query front's unpadded rows.
+                for dcp, folds in ((8, expected), (16, expected), (1, False)):
+                    with patch(
+                        "sgl_nvidia_mega.kimi_k31.dsa.verify.dcp_layout",
+                        return_value=(dcp, 0),
+                    ):
+                        self.assertIs(module.FOLD_INDEX_PROJECTION, folds)
         importlib.reload(verify_binding)
 
 

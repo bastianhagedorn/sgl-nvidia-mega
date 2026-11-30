@@ -10,12 +10,30 @@ import torch
 
 from .verify_contract import served_request_batches
 
-# Read by SGLang's sparse verify binding (optional read, False when absent): pack each MLA layer's indexer wk
-# [128, 7168] and weights_proj [32, 7168] after [qkv-a | gate] in the verify projection's one allocation (padded to
-# FOLDED_ROW_ALIGN rows), so one GEMM produces the index key and the head gate (dsa/verify.py's folded index front).
-# SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT=0 keeps the unfolded [qkv-a | gate] packing and the separate index chain
-# (development A/B switch).
-FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") != "0"
+# The folded index front under DCP (dsa/verify.py FusedIndexFront / SmallIndexFront).
+# SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT=0 keeps the separate index chain there (development A/B switch).
+INDEX_FRONT = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") != "0"
+
+
+def fold_index_projection() -> bool:
+    """Whether the host pads the packed [qkv-a | gate | wk | weights_proj] projection to FOLDED_ROW_ALIGN rows for
+    the folded index front: under DCP, where that front serves the sparse verify. At DCP1 the host packs the same
+    rows unpadded, for the sparse verify's query front (dsa/verify.py _enable_qf). Rank-uniform."""
+    if not INDEX_FRONT:
+        return False
+    from .dsa.verify import dcp_layout
+
+    return dcp_layout()[0] > 1
+
+
+def __getattr__(name):
+    # Read by SGLang's sparse verify binding (optional read, False when absent) when it packs the MLA projections,
+    # after the parallel state is set, so the answer depends on the attention DCP.
+    if name == "FOLD_INDEX_PROJECTION":
+        return fold_index_projection()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 # "2": the DCP q-mailbox step runs the index front, scoring and top-k exchange on main right behind the projection (PDL)
 # and the MLA query on the index stream; otherwise the front runs on the index stream beside the MLA query.
 FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "2"
@@ -28,7 +46,7 @@ FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "
 # projection end -> top-k push end 31.4 -> 29.1 us (R9-MK-ROW-FRONTS C2, ARIA 6f0cb8cd). FusedIndexFront widths
 # (<= 16 rows) keep the index stream.
 FRONT_ON_MAIN_SMALL = (
-    FOLD_INDEX_PROJECTION and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_MAIN", "1") == "1"
+    INDEX_FRONT and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_MAIN", "1") == "1"
 )
 # With the front on main at SmallIndexFront widths, the MLA query forks after the index score
 # (SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_QUERY_LATE, default "1"; "0" forks it behind the projection as C2 did). Beside

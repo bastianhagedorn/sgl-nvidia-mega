@@ -20,6 +20,8 @@ from .verify_indexer import IndexKeyWeights, PreparedVerifyIndexKey
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel",),
+    # Through the host binding's MLA attention scalars (verify_weights.WeightModel's indexer).
+    "srt/layers/attention/dsa/dsa_indexer.py": ("index_topk",),
 }
 
 logger = logging.getLogger(__name__)
@@ -101,6 +103,7 @@ def _projection_layout(weights):
     pad] one, whose wk rows must be the indexer's own Parameter storage."""
     from sgl_nvidia_mega.kimi_k31.k3.projection_storage import mla_pitch, rank_heads
 
+    from .projection_storage import qf_columns
     from .verify_binding import folded_index_layout
 
     mla = [r for r in weights.layers if r.attention_kind == 0]
@@ -110,13 +113,16 @@ def _projection_layout(weights):
     rows = rows.pop()
     from sglang.srt.runtime_context import get_parallel
 
-    base = mla_pitch(rank_heads(int(get_parallel().tp_size)))
-    if rows == base:
+    heads = rank_heads(int(get_parallel().tp_size))
+    base = mla_pitch(heads)
+    qf_pitch = qf_columns(heads)[2]
+    if rows in (base, qf_pitch):  # unfolded, or the query front's unpadded [... | wk | weights_proj]
         return rows, None
     key, gate, folded = folded_index_layout(base)
     if rows != folded:
         raise ValueError(
-            f"K31 verify MLA projection has {rows} rows: [qkv-a | gate] is {base}, folded {folded}"
+            f"K31 verify MLA projection has {rows} rows: [qkv-a | gate] is {base}, query front {qf_pitch}, "
+            f"folded {folded}"
         )
     for record in mla:
         a = record.attention
@@ -204,6 +210,10 @@ class BuiltK31Verify:
             self.widths,
         )
         model = WeightModel(weights)
+        # The host's packed MLA projection fixes the in-projection pitch: [q_a | kv_a | gate | wk | weights_proj]
+        # (TP16 3040, TP8 3808; dsa/verify.py's query front reads the indexer columns), the folded front's padded
+        # form of it (3072 / 3840; verify_binding.FOLD_INDEX_PROJECTION) or [q_a | kv_a | gate] (2880 / 3648).
+        # build_resources checks every MLA layer against it.
         mla_rows, self.folded_index = _projection_layout(weights)
         self.resources = build_resources(
             model,
@@ -223,12 +233,14 @@ class BuiltK31Verify:
             self.front_widths = frozenset(w for w in self.widths if w <= FRONT_MAX_ROWS)
             _split_projections(self.resources, self.folded_index[0], self.front_widths)
         self.indexers = {}
+        index_topks = set()
         for layer in self.resources.layers:
             if not hasattr(layer.self_attn, "q_b_proj"):
                 continue
             indexer = layer.self_attn.indexer
             if not indexer.skip_rope or indexer.apply_hadamard:
                 raise ValueError("K31 verify index-K requires NoPE without Hadamard")
+            index_topks.add(int(indexer.index_topk))
             self.indexers[int(layer.layer_idx)] = PreparedVerifyIndexKey(
                 IndexKeyWeights(
                     indexer.wk.weight,
@@ -237,6 +249,13 @@ class BuiltK31Verify:
                     float(indexer.k_norm.variance_epsilon),
                 )
             )
+        if len(index_topks) != 1:
+            raise ValueError(
+                f"K31 verify: MLA indexers differ in index top-k: {sorted(index_topks)}"
+            )
+        # Keys selected per query row (the model's index_topk): sparse verify sizes its selection by it and runs a
+        # sparse core compiled for another top-k only where it equals that core's (dsa/verify.py).
+        self.index_topk = index_topks.pop()
         self.executor = K31VerifyExecutor(
             self.resources,
             self.indexers,
