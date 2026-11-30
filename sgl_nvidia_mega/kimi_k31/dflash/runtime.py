@@ -1259,6 +1259,16 @@ class K31DFlashRuntime:
         its graph inputs out of the process-wide input-buffer pool."""
         return self._plan_stream is not None and "verify" in self._plan_parts
 
+    @property
+    def plans_verify_before_draft_writes(self) -> bool:
+        """Read by SGLang before the draft graph captures: the verify's graph inputs are
+        loaded on the plan stream before the draft writes the drafted tokens, so the
+        verify replay must copy them again (its prefilled-input skip would replay the
+        planned tokens)."""
+        return self._plan_stream is not None and bool(
+            {"verify", "verify_early"} & self._plan_parts
+        )
+
     def _plan_round(self, batch, block: _DraftBlock) -> tuple:
         """The draft's and the verify's forward metadata and graph inputs, planned on
         the plan stream behind the block's preparation: (the draft's ready event or
