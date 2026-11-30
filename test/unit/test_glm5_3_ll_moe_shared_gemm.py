@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The TP4 shared expert's GEMMs on ``ll.gemm`` (roles ``shared_gate_up`` / ``shared_down``), on CPU.
 
+The plan and slot checks are written for the SM103 LL extensions off (``ext_gate``); on,
+both roles are shipped slots that GB300 serves at 9-32 rows on TGV.
+
 - both roles are opt-in ``ll.gemm`` units (run only when listed) with BF16 outputs;
 - GB300's plan serves them at 17-24 rows (split-K for gate_up, TGV for down) and
   leaves 1-16 rows on SGLang's GEMM;
@@ -58,6 +61,7 @@ def _moe_mlp(shared):
 # ------------------------------------------------------------------ the roles
 
 
+@pytest.mark.ext_gate(False)
 def test_the_roles_are_opt_in_gemm_units(monkeypatch):
     for role in ROLES:
         unit = f"ll.gemm.{role}"
@@ -71,6 +75,7 @@ def test_the_roles_are_opt_in_gemm_units(monkeypatch):
     assert not [r for r in runtime.slot_reasons() if "unknown slot" in r]
 
 
+@pytest.mark.ext_gate(False)
 def test_gb300_serves_17_to_24_rows_only():
     for role in ROLES:
         e = plan.entry(role, SHAPES[role])
@@ -85,6 +90,7 @@ def test_gb300_serves_17_to_24_rows_only():
     assert down.kernel == plan.TGV
 
 
+@pytest.mark.ext_gate(False)
 @pytest.mark.parametrize("m", [17, 18, 20, 24])
 def test_the_split_k_tactic_fits_one_wave(m):
     n = SHAPES["shared_gate_up"][0]

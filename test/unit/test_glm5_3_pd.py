@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """GLM-5.3 / GLM-5.2 in a PD-disaggregated deployment (``spec.pd_reasons``), on CPU:
 the decode role is served at the TP4 profiles and at the TP8 envelope (4 or 6 tokens
-per request); the TP8 prefill role and TP8 widths outside the envelope stay refused."""
+per request; 4-8 with the SM103 LL extensions, ``ext_gate``); the TP8 prefill role and
+TP8 widths outside the envelope stay refused."""
 
 from types import SimpleNamespace
 
@@ -24,10 +25,7 @@ def cfg(tp, tokens, mode):
     "tp, tokens, mode",
     [
         (8, 4, "decode"),
-        (8, 5, "decode"),
         (8, 6, "decode"),
-        (8, 7, "decode"),
-        (8, 8, "decode"),
         (4, 6, "decode"),
         (4, 3, "decode"),
         (8, 6, "null"),
@@ -52,3 +50,16 @@ def test_refused(tp, tokens, mode):
     (why,) = spec.pd_reasons(cfg(tp, tokens, mode))
     assert f"PD disaggregation ({mode} role)" in why
     assert f"not at TP{tp} with {tokens} tokens per request" in why
+
+
+@pytest.mark.ext_gate(True)
+@pytest.mark.parametrize("tokens", [5, 7, 8])
+def test_the_tp8_decode_role_serves_5_7_8_tokens_with_the_extensions(tokens):
+    assert spec.pd_reasons(cfg(8, tokens, "decode")) == []
+
+
+@pytest.mark.ext_gate(False)
+@pytest.mark.parametrize("tokens", [5, 7, 8])
+def test_the_tp8_decode_role_refuses_5_7_8_tokens_without_the_extensions(tokens):
+    (why,) = spec.pd_reasons(cfg(8, tokens, "decode"))
+    assert f"not at TP8 with {tokens} tokens per request" in why

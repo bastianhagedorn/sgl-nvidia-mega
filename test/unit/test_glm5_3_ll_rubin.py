@@ -301,6 +301,7 @@ def test_router_splitk_stays_stock_on_rubin():
     assert e is None and "no measured plan" in why
 
 
+@pytest.mark.ext_gate(False)
 def test_rubin_gemm_splitk_tactics_fit_one_wave():
     from sgl_nvidia_mega.glm5_3.ll import gemm_plan as plan
 
