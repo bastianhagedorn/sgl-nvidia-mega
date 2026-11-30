@@ -112,6 +112,7 @@ def _schedule(
     calls=None,
     one_stream=False,
     split_step=False,
+    prefetch_log=None,
 ):
     """``padded``: the trtllm-gen build (PreparedSparseVerifyMla(padded_core=True)); else DCP1 runs the split core.
     ``calls``: a dict that receives the split core's and the fold's arguments. ``one_stream``: the build admits the
@@ -138,6 +139,7 @@ def _schedule(
         "to_cute": lambda t, *a: ("cute", t, *a),
         "stream": lambda device: "s",
         "_QF_STOCK_CHAIN_LOGGED": [True],
+        "_PREFETCH_LOGGED": [True],
         "store_index_k": lambda key, cache, slots, norm: log.add("index_k_store"),
     }
     _compile(
@@ -149,10 +151,13 @@ def _schedule(
         scope,
     )
     run, index_query, attend = scope["run"], scope["index_query"], scope["attend"]
-    qf_calls = []
+    qf_calls, prefetches = [], []
 
-    def run_qf(projected, key_col, gate_col, slots, cache, norm, dcp_layout):
+    def run_qf(
+        projected, key_col, gate_col, slots, cache, norm, dcp_layout, prefetch=None
+    ):
         qf_calls.append((key_col, gate_col, slots, norm, dcp_layout))
+        prefetches.append(prefetch)
         log.add("index_query")
         log.add("index_k_store")  # inside the kernel, before it completes
         return None, None
@@ -192,6 +197,7 @@ def _schedule(
         local_slots=None,
         causal_lengths="causal",
         split=split_step,
+        score_contexts="contexts",
     )
     split_core = (
         not padded and not dcp
@@ -263,9 +269,11 @@ def _schedule(
         "out",
         cache=_Rows(rows),
         slots="slots",
-        block_table=None,
+        block_table="table",
         lengths="lengths",
     )
+    if prefetch_log is not None:
+        prefetch_log.extend(prefetches)
     if qf:
         return log.events, qf_calls
     return log.events
@@ -1038,6 +1046,28 @@ class K31OneStreamSchedule(unittest.TestCase):
             self.assertIn("main:mla_query", ev, kwargs)
             self.assertNotIn("main:mla_query late", ev, kwargs)
             self.assertNotIn("index:topk releasing at entry", ev, kwargs)
+
+
+class K31IndexKPrefetch(unittest.TestCase):
+    """The fused kQF index query gets the replicated logits' (page table, score contexts) to prefetch, on the
+    replicated step only (DCP and the context-split step score only this rank's pages)."""
+
+    def test_replicated_step_prefetches_the_logits_pages(self):
+        for one_stream in (False, True):
+            got = []
+            _schedule(
+                fused=True, dcp=False, qf=True, one_stream=one_stream, prefetch_log=got
+            )
+            self.assertEqual(got, [("table", "contexts")], one_stream)
+
+    def test_no_prefetch_under_dcp_or_on_a_split_step(self):
+        for kwargs in (
+            dict(dcp=True),
+            dict(dcp=False, one_stream=True, split_step=True),
+        ):
+            got = []
+            _schedule(fused=True, qf=True, prefetch_log=got, **kwargs)
+            self.assertEqual(got, [None], kwargs)
 
 
 class K31OneStreamBuild(unittest.TestCase):
