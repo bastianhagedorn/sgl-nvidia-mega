@@ -192,7 +192,10 @@ class BuiltK31Verify:
         kda_commit below."""
         if not RUNTIME:
             return ""
-        return "sgl_nvidia_mega.kimi_k31.dflash.runtime:K31DFlashRuntime"
+        # dflash/runtime.py under attention DCP, dflash/runtime_dcp1.py at DCP 1
+        from .dcp_dispatch import dflash_runtime_path
+
+        return dflash_runtime_path()
 
     def __init__(self, weights, deadline_s):
         from .verify_weights import WeightModel

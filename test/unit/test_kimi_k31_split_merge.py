@@ -1547,12 +1547,19 @@ class K31DFlashRuntimeNaming(unittest.TestCase):
         name = BuiltK31Verify.dflash_runtime.fget
         saved = list(DRAFT_CHAINS)
         self.addCleanup(lambda: DRAFT_CHAINS.__setitem__(slice(None), saved))
+        # Attention DCP > 1 names this runtime, DCP 1 the min-latency line's
+        # (kimi_k31/dcp_dispatch.py).
+        dcp1_path = "sgl_nvidia_mega.kimi_k31.dflash.runtime_dcp1:K31DFlashRuntime"
         for chains in ([], [object()]):
             DRAFT_CHAINS[:] = chains
-            with patch.object(verify_spec, "RUNTIME", True):
-                self.assertEqual(name(None), K31DFlashRuntimeGuard.PATH)
-            with patch.object(verify_spec, "RUNTIME", False):  # K31MK_DFLASH_RUNTIME=0
-                self.assertEqual(name(None), "")
+            for dcp, path in ((8, K31DFlashRuntimeGuard.PATH), (16, K31DFlashRuntimeGuard.PATH), (1, dcp1_path)):
+                with patch(
+                    "sgl_nvidia_mega.kimi_k31.dsa.verify.dcp_layout", return_value=(dcp, 0)
+                ):
+                    with patch.object(verify_spec, "RUNTIME", True):
+                        self.assertEqual(name(None), path)
+                    with patch.object(verify_spec, "RUNTIME", False):  # K31MK_DFLASH_RUNTIME=0
+                        self.assertEqual(name(None), "")
 
 
 class K31KdaCommitInputs(unittest.TestCase):
