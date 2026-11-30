@@ -101,7 +101,6 @@ SGLANG_READS = {
         "sampling_mask_batch_indices",
     ),
     "srt/managers/schedule_batch.py": ("ScheduleBatch",),
-    "srt/sampling/sampling_batch_info.py": ("step_penalties",),
     "srt/managers/utils.py": ("GenerationBatchResult",),
     "srt/server_args.py": ("ServerArgs",),
     "srt/speculative/eagle_worker_v2.py": ("EAGLEWorkerV2",),
