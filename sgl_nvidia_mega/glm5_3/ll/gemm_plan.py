@@ -27,6 +27,8 @@ from typing import Dict, Optional, Tuple
 
 import msgspec
 
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_on
+
 SPLITK = "splitk"
 TGV = "tgv"
 
@@ -139,8 +141,19 @@ PLAN: Tuple[Entry, ...] = (
     #   splitKreduce at bs=3 (M=18..21).
     # - shared_down (6144, 512): TGV beats cuBLAS at M=9..32 with PDL.
     # - q_b / wq_b keep stock SGLang Tgv64x16 (faster cold than warp_sk in 2350027).
-    Entry("shared_gate_up", (1024, 6144), (_tgv(9, 32),)),
-    Entry("shared_down", (6144, 512), (_tgv(9, 32),)),
+    # Off (ext_gate): the 17-24-row entries measured before (split-K 64x32/k2 5.15 us
+    # and TGV 2.40 us vs cuBLAS split-K + reduce 6.3-6.4 / 3.1 us at 18 and 24 rows).
+    *(
+        (
+            Entry("shared_gate_up", (1024, 6144), (_tgv(9, 32),)),
+            Entry("shared_down", (6144, 512), (_tgv(9, 32),)),
+        )
+        if ext_on()
+        else (
+            Entry("shared_gate_up", (1024, 6144), (_sk(17, 24, 64, 32, 2, 9),)),
+            Entry("shared_down", (6144, 512), (_tgv(17, 24),)),
+        )
+    ),
     # Deferred (measured, not served by default):
     # TP8 shapes: the TP8 families own these sections at TP8.
     Entry("o_proj", (6144, 2048), (_tgv(1, 96),), preferred=False),
