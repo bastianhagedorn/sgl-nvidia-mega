@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Portions adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/front.py as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890): the release
+# of the routed experts at the routing kernel's entry (EARLY_ROUTE) and the gated split-K
+# shared expert (gated()). The rest follows the same module as this package's Kimi K3 base.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): per-(TP, verify) EARLY_ROUTE and GATED tables and the claimed
+# experts' split (CLAIMED_SPLITS).
 """MoE front: the weight-stationary [router shard; down shard] GEMM publishes logits
 and the latent shard into a multicast mailbox row; the routing kernel polls all 896
 logits, ranks the top16 (sigmoid + bias, renormalized) and Lamport-copies the latent."""

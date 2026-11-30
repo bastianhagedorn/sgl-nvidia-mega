@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/query.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): the DFlash2 draft's MLA query and value as subclasses of this package's MlaQuery /
+# MlaValue, with a per-tile request cap and BF16 q_pe staging for the Domino draft's layer chain.
 """Draft MLA query / value: the K3 megakernel's ``MlaQuery`` (tiled, B >= TILED_FROM) and
 ``MlaValue`` with the two DFlash2 draft differences, as subclasses so the target kernels
 stay untouched:

@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Adapted from vLLM's vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
-# (TcsDecode and its tcs_* helpers, verbatim; image vllm/vllm-openai:kimi-k31-mc-f4c9618, vllm
-# 0.1.dev25380+gf4c96184b). Changes here: this package's module layout, the mailboxes of
-# sm103/dsa/mailbox.DcpQueryBox (the same q / partial / LSE layouts as vLLM's DcpBox "bf16"), the
-# compile entry, and no switch (the mailbox path decides from the setup).
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
+# (TcsDecode, TcsDecodePair and their tcs_* / pair_* helpers, verbatim) as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890).
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): this package's module layout; the mailboxes of
+# sm103/dsa/mailbox.DcpQueryBox (the same q / partial / LSE layouts as vLLM's DcpBox
+# "bf16"); the compile entry (compile_tcs) and the width plan (tcs_plan); no switch (the
+# mailbox path decides from the setup).
 """Tensor-core sparse decode of the K3.1 DCP sparse verify (TcsDecode): every rank's
 gathered query heads (the q mailbox) over this rank's compacted KV rows (the selection's
 ``local_rows`` / ``counts``), pushing the merged rows and base-2 LSEs straight into their

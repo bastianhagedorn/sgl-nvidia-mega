@@ -1,5 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py (ExpertsKernel) as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890): the claimed
+# work list (scheduler warp, claimed producer and MMA walk, claimed_units / claimed_fc2,
+# segment sums), the static walk (consume_static, walk_fc1, balance), the dynamic FC2
+# claims (fc2_dynamic) and the in-kernel next-weights L2 prefetch (prefetch,
+# PREFETCH_ROWS; vLLM PR #66532). The rest of the file is this package's Kimi K3 base
+# engine, which follows the same vLLM module.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): claimed FC1 K segments cut at the static grid's boundaries
+# (cut_grid), so the outputs are bitwise the static engine's; work-list counters at
+# ExpertsGeometry.ws_claim; the unit-rows ring in free misc bytes above capacity 16; the
+# prefetch table named `ahead` (flat Int64 [2 x PREFETCH_ROWS]); the routing-plan copy at
+# TP8 5-7 rows; no environment switches.
 """Persistent routed experts: TMA producer, MXFP8 activations, FP4 x MXFP8 FC1/FC2 MMAs,
 SiTU hidden exchange and output epilogue. Capacity <= 8 keeps the batch's activations in
 SMEM; capacity > 8 (grouped) runs (expert, <= 8 tokens) units whose FC1 stages gather

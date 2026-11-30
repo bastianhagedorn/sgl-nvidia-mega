@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail_runtime.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and the EARLY table (TP8 5-64 rows release the next AttnRes
+# at entry).
 """Routed MoE tail: one fused kernel finalizes this rank's top-16 rows, multicasts the
 latent partial and peer-stores the shared shard (three rotating parities), all-reduces
 and RMS-normalizes per K-slice, runs the K-split up projection and multicasts the output

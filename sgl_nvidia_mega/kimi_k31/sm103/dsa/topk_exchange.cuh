@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Adapted from radixark/sglang-k31#307 (ae49e67d51d5,
-// python/sglang/kernels/jit/csrc/dsa/dcp_topk_exchange.cuh), whose design follows vLLM's
-// CuTe DSL kernels vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/{indexer,
-// topk_exchange}.py (vllm-project/vllm@78e9a0c28093, Apache-2.0). Changes from #307: the
-// order key maps -0 to +0 (SGLang's dcp_topk_merge.cuh / top-k mode 2 tie key, so the
-// selected set is the stock one also where a row's threshold falls on a zero score), and
-// a peer wait faults after the megakernel's build deadline instead of a fixed 120 s.
+// SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Adapted from radixark/sglang-k31#307 (ae49e67d51d5; NVIDIA-authored, private repository),
+// python/sglang/kernels/jit/csrc/dsa/dcp_topk_exchange.cuh, which builds on SGLang's
+// python/sglang/kernels/jit/csrc/dsa/dcp_topk_merge.cuh (https://github.com/sgl-project/sglang,
+// Apache License 2.0) and whose design follows vLLM's CuTe DSL kernels IndexerLocalTopk and
+// ExchangeMerge (https://github.com/vllm-project/vllm, Apache License 2.0, Copyright contributors to the vLLM
+// project: vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/{indexer,topk_exchange}.py at
+// vllm-project/vllm@78e9a0c28093). This file has been modified from its original version.
+// Modified for sgl-nvidia-mega by NVIDIA (2026): the order key maps -0 to +0 (SGLang's
+// dcp_topk_merge.cuh / top-k mode 2 tie key), and a peer wait faults after the megakernel's
+// build deadline instead of a fixed 120 s.
 //
 // DSA decode context parallelism (DCP): the global top-k as a local top-k whose
 // epilogue pushes its candidates over NVLink, then an exact merge launched early
