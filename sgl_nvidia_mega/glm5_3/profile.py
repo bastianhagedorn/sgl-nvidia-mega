@@ -20,6 +20,7 @@ from sgl_nvidia_mega.glm5_3 import TP_SIZE, targets
 from sgl_nvidia_mega.glm5_3.ll.target import Target
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS as PLAN_MAX_ROWS
 from sgl_nvidia_mega.glm5_3.plan import SERVED_TOKENS_PER_REQUEST
+from sgl_nvidia_mega.glm5_3.ext_gate import ext_default, ext_on
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -51,7 +52,7 @@ SGLANG_READS = {
 # run the kernel units (registry, units.py) up to 48 rows (8 requests at 6 tokens: a
 # PD decode role at --max-running-requests 24 runs 92-95% of its steps within that).
 TP8 = {(TP_SIZE, t): PLAN_MAX_ROWS for t in SERVED_TOKENS_PER_REQUEST}
-UNITS = {(4, t): 48 for t in (3, 4, 5, 6)}
+UNITS = {(4, t): 48 for t in ((3, 4, 5, 6, 7, 8) if ext_on() else (3, 4, 5, 6))}
 ACCEPTED = {**TP8, **UNITS}
 # The spec's max_rows: SGLang asks for the widths range(tokens, MAX_ROWS + 1, tokens)
 MAX_ROWS = 48
