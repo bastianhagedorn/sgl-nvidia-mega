@@ -468,8 +468,10 @@ class LLAttention(AttentionStep):
         """``q_b_proj_forward`` (``[rows, heads, qk_head_dim]``)."""
         form = self.forms.q_b
         if form is None:
+            # Off (ext_gate): SGLang's q_b_proj_forward, whose min-latency fused-A GEMM
+            # serves 1-16 rows; ll.linear's stock path would take quant_method.apply.
             qb = getattr(attn, "q_b_proj", None)
-            if qb is not None and getattr(qb, "weight", None) is not None:
+            if ext_on() and qb is not None and getattr(qb, "weight", None) is not None:
                 return ll.linear("q_b", qb, q).view(
                     -1, attn.num_local_heads, attn.qk_head_dim
                 )
@@ -478,6 +480,8 @@ class LLAttention(AttentionStep):
         return out.view(-1, attn.num_local_heads, attn.qk_head_dim)
 
     def _wq_b(self, indexer, q_lora: torch.Tensor) -> torch.Tensor:
+        if not ext_on():
+            return super()._wq_b(indexer, q_lora)
         return ll.linear("wq_b", indexer.wq_b, q_lora)
 
     def indexer_split(
