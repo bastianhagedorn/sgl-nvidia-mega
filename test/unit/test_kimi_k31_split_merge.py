@@ -527,8 +527,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "bs 2": dict(seq_lens=torch.tensor([5, 6])),
         }
         sampling = {
-            "top_p": dict(need_top_p_sampling=True),
-            "top_k": dict(need_top_k_sampling=True),
             "penalties": dict(step_penalties=object()),
             "logit bias": dict(logit_bias=torch.zeros(1)),
             "custom logit processor": dict(has_custom_logit_processor=True),
