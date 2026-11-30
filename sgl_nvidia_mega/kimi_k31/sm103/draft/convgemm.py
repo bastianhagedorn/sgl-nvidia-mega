@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# Portions adapted from FlashInfer v0.7.0.post1 (https://github.com/flashinfer-ai/flashinfer,
+# Apache-2.0): flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py, through this
+# package's SplitKGemm (sm103/k3/gemm/splitk.py). Modified for sgl-nvidia-mega (2026): the
+# DFlash grouped conv's prepare side folded into the split-K epilogue.
 """Draft conv projection with the DFlash grouped conv's prepare side folded into the
 split-K epilogue: ``ConvSplitKGemm`` subclasses the vendored
 ``SplitKGemm`` (whose module, class and compile cache stay untouched, so the target's

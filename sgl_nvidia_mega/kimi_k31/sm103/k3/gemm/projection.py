@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/gemm/projection.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and the cp.async warp split-K routing of the <= 8-row verify
+# projections.
 """Split-K projection on the FlashInfer CuTe core vendored in ``splitk.py`` (with an
 evict_first weight TMA; policies map padded rows to (M tile, N tile, split K,
 stages); attention owns live slot masks)."""

@@ -1,5 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Portions adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts_runtime.py as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890): the claimed,
+# static and dynamic schedule tables and helpers (CLAIMED, STATIC, DYNAMIC, static(),
+# dynamic(), PREGROUP) and run()'s `ahead` table. The rest follows the same module as
+# this package's Kimi K3 base.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): per-TP (plain decode, verify) tables, two tile pairs per claim at TP8
+# 9-64 rows, no environment switches.
 """Persistent routed experts for B<=64 (B>8: grouped units of <=8 tokens per expert)
 over one shared core and model-owned workspace. The entry wait completes the
 predecessor (incl. workspace rearm/counters) before shared state is read; output rows

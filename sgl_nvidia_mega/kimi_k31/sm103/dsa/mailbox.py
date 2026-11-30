@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Adapted from radixark/sglang-k31#307 (ae49e67d51d5,
-# sgl-nvidia-mega/sgl_nvidia_mega/kimi_k31/dsa/dcp_mailbox.py), whose QueryWait and the push /
-# merge of DcpSparseValue are adapted from vLLM's
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from radixark/sglang-k31#307 (ae49e67d51d5; NVIDIA-authored, private repository),
+# sgl-nvidia-mega/sgl_nvidia_mega/kimi_k31/dsa/dcp_mailbox.py, whose QueryWait and the push /
+# merge of DcpSparseValue are adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
 # vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py (QueryWait) and
-# cutedsl/mla/dcp.py (DcpValue) (vllm-project/vllm@78e9a0c28093). Changes here: this
-# package's module layout, the mailbox rows from the verify's widths, and no switch (the
-# verify decides from the setup).
+# cutedsl/mla/dcp.py (DcpValue) at vllm-project/vllm@78e9a0c28093.
+# This file has been modified from its original version. Modified for sgl-nvidia-mega by
+# NVIDIA (2026): this package's module layout, the mailbox rows from the verify's widths, the
+# merge as the stock Triton combine's instructions (bitwise), the pushed merge's rows per CTA,
+# and no switch (the verify decides from the setup).
 """The K3.1 sparse verify's DCP exchange without collectives (DCP = TP; each rank's cache
 holds 1 / DCP of every context), around the megakernel's trtllm-gen CP core:
 

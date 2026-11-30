@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# Adapted from FlashInfer v0.7.0.post1 (https://github.com/flashinfer-ai/flashinfer,
+# Apache-2.0): flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py, through this
+# package's SplitKGemm (sm103/k3/gemm/splitk.py). This file has been modified from its
+# original version. Modified for sgl-nvidia-mega by NVIDIA (2026): each TP rank streams its
+# share of the replicated qkv-a M tiles and the owner CTA multicasts its BF16 tile into every
+# rank's LatentBox (Lamport sentinel, three parities, re-arm in warp 3).
 """TP-sharded MLA latent projection: the folded [qkv-a | gate | wk | weights_proj | pad] split-K GEMM where each TP
 rank streams only its share of the replicated 2112-row qkv-a block and all-gathers the latent from its epilogue.
 

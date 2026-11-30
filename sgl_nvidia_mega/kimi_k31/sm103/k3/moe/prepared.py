@@ -1,5 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Portions adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/runtime/prefetch.py (EXPERTS_AHEAD and the (address, bytes)
+# weight ranges of the experts' L2 prefetch table) and
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/prepared.py (the urgent side stream of
+# gated batches and its once-per-step join), as shipped in
+# vllm/vllm-openai:kimi-k31-mc-f4c9618 (vllm 0.1.dev25380+gf4c96184b, commit f4c96184b890).
+# This file has been modified from its original version. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): a static rows -> MiB cap table per TP bound once per layer
+# (bind_ahead), per-(TP, verify) JOIN tables, and the claimed experts' FC1 cut.
 
 """Prepared MoE provider: one model owner serializes its scratch, no tensor pointers
 are rebound at execution, and the side stream joins before the tail."""

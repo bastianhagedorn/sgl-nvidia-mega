@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and the o-projection AR consumer's re-arm handoff to group 1.
 """O-projection all-reduce consumer (``groups`` 128-thread groups poll disjoint
 rank slots, group 0 sums in rank order into the AttnRes) and TP16 fused producer +
 consumer. With ``twoshot`` the mailbox is the one-slot gather row of

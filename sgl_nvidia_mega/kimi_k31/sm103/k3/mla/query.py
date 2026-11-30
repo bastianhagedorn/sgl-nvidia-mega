@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/query.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and polling of a TP-sharded latent.
 """Cluster MLA query RMSNorm, Q_B projection, W_UK absorption and paged FP8 KV insert.
 Static weights load before the PDL wait; current-token data is consumed after it."""
 

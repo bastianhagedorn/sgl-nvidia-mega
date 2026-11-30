@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/shared.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and the QUEUED / CLAIMED_SPLITS SharedDown launch shapes.
 """Fused shared expert for B>8: gate/up, SiTU, down and the routed tail's reduce-scatter
 push in one persistent tcgen05 kernel, synchronized by DSMEM and one global-memory
 barrier instead of kernel bounds.

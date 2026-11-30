@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from radixark/sglang-k31#307 (ae49e67d51d5,
-# python/sglang/kernels/ops/attention/dsa/dcp_topk_exchange.py).
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from radixark/sglang-k31#307 (ae49e67d51d5; NVIDIA-authored, private repository),
+# python/sglang/kernels/ops/attention/dsa/dcp_topk_exchange.py. Modified for sgl-nvidia-mega
+# by NVIDIA (2026): this package's JIT loader and module layout.
 """DSA DCP decode top-k as a local top-k with an NVLink push and a PDL-early exact
 merge (topk_exchange.cuh). Same selected set as SGLang's candidate top-k +
 ``DcpTopKMerge`` + ``dcp_localize_compact``."""

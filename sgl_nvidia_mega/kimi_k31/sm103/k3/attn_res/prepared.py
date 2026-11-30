@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/attn_res/prepared.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout and an opt-in shared-memory carveout beside the co-scheduled
+# cp.async projections.
 """Prepared seven-CTA AttnRes consumers for ordinary or Lamport mailbox input."""
 
 from functools import cache

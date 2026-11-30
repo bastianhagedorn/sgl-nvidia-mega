@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# Adapted from vLLM (https://github.com/vllm-project/vllm, Apache License 2.0):
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/kernel.py
+# (the Kimi K3 specialized decode; vLLM PR #61867 and later). Modified for sgl-nvidia-mega
+# (2026): this package's module layout, FP32 ReplaySSM records and the Q6 token-owned prologue below
+# the cluster at 1-2 requests.
 """Cluster-split KDA recurrence; an optional fifth warp projects F_B and multicasts the
 decays while the main warps run the convolution and query/key normalization."""
 
