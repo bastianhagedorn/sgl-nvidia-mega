@@ -76,7 +76,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.sampling.sampling_batch_info import adjusts_logits
+from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
 try:  # an SGLang with the one-launch draft block prep (L2; SGLANG_OPTIONAL_READS)
@@ -99,7 +99,6 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_TOKEN_MODE,
     draft_tp_context,
 )
-from sglang.srt.speculative.target_verify import adjust_verify_logits
 
 from .aux_graphs import AuxGraphs
 from .commit import KdaCommit
@@ -134,6 +133,7 @@ SGLANG_READS = {
         "capture_head_hooks",
         "decode_cuda_graph_runner",
         "token_to_kv_pool_allocator",
+        "sampling_pipeline",
     ),
     "srt/model_executor/runner/decode_cuda_graph_runner.py": (
         "can_run_graph",
@@ -174,7 +174,6 @@ SGLANG_READS = {
         "_is_all_greedy",
         "_resolve_dflash_embedding_module",
     ),
-    "srt/speculative/target_verify.py": ("adjust_verify_logits",),
     "srt/speculative/draft_worker_common.py": ("make_draft_input_v2",),
     "srt/speculative/spec_info.py": ("SpeculativeAlgorithm",),
     "srt/speculative/spec_utils.py": (
@@ -203,7 +202,8 @@ SGLANG_READS = {
         "kv_allocated_len",
     ),
     "srt/sampling/sampling_batch_info.py": (
-        "adjusts_logits",
+        "watermark",
+        "sampling_mask_batch_indices",
         "temperatures",
         "need_top_k_sampling",
         "need_top_p_sampling",
@@ -225,6 +225,16 @@ SGLANG_OPTIONAL_READS = {
     "srt/speculative/dflash_draft_window_ring.py": ("fill_new_requests", "block_locs"),
     "srt/model_executor/runner/decode_cuda_graph_runner*.py": (
         '"private_graph_inputs"',
+    ),
+    "srt/sampling/sampling_pipeline.py": (
+        "VerifyRoute",
+        "derive",
+        "derive(has_grammar)",
+        "derive(has_watermark)",
+        "adjusts_logits",
+        "plan_verify",
+        "plan_verify(watermark_full_mask)",
+        "adjust",
     ),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
@@ -882,10 +892,14 @@ class K31DFlashRuntime:
             return "logprobs"
         if sampling_info is None:
             return None
-        # Nor penalties, logit bias, custom processors, watermarks or sampling masks
-        # (as SGLang's round's _can_skip_verify_logits; the grammar is handed back above).
+        # Nor penalties, logit bias, custom processors, watermarks or sampling masks.
+        route = VerifyRoute.derive(
+            sampling_info,
+            has_grammar=batch.has_grammar,
+            has_watermark=sampling_info.watermark is not None,
+        )
         if (
-            adjusts_logits(sampling_info, has_grammar=False)
+            route.adjusts_logits
             or sampling_info.sampling_mask_batch_indices is not None
         ):
             return "adjusted logits"
@@ -1362,15 +1376,11 @@ class K31DFlashRuntime:
                 logits_output.next_token_logits = None
                 after_sample()
             else:
-                # SGLang's round adjusts gathered logits before its greedy argmax
-                # (its shared verify stage; no grammar mask: _unserved).
+                # SGLang's round adjusts gathered logits before its greedy argmax.
                 if sampling_info is not None:
-                    adjust_verify_logits(
-                        shard,
-                        sampling_info=sampling_info,
-                        grammar_mask=None,
-                        draft_tokens=draft_tokens,
-                        has_custom_logit_processor=sampling_info.has_custom_logit_processor,
+                    pipeline = self._target_worker.model_runner.sampling_pipeline
+                    pipeline.plan_verify(batch, watermark_full_mask=False).adjust(
+                        shard, draft_tokens
                     )
                 target_predict = torch.argmax(shard, dim=-1)
                 after_sample()
@@ -1417,12 +1427,9 @@ class K31DFlashRuntime:
             if deferred:
                 shard = target_lp.finish_deferred_gather(shard)
                 logits_output.next_token_logits = shard
-            adjust_verify_logits(
-                shard,
-                sampling_info=sampling_info,
-                grammar_mask=None,
-                draft_tokens=draft_tokens,
-                has_custom_logit_processor=sampling_info.has_custom_logit_processor,
+            pipeline = self._target_worker.model_runner.sampling_pipeline
+            pipeline.plan_verify(batch, watermark_full_mask=False).adjust(
+                shard, draft_tokens
             )
             topp = self._topp_accept
             if topp is not None and topp.serves(

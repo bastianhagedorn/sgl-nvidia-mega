@@ -228,6 +228,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             req_to_token_pool=types.SimpleNamespace(req_to_token=None),
             runner_ids=types.SimpleNamespace(plan=self._plan),
             attn_backend="target attention",
+            sampling_pipeline=types.SimpleNamespace(
+                plan_verify=lambda batch, **kw: types.SimpleNamespace(
+                    adjust=lambda logits, draft_tokens: log("adjust")
+                )
+            ),
         )
         self.verify_out = types.SimpleNamespace(
             logits_output=types.SimpleNamespace(
@@ -342,7 +347,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "get_exec": lambda: graphs,
             "get_spec": lambda: self.spec,
             "get_disagg": lambda: self.disagg,
-            "adjust_verify_logits": lambda *a, **kw: log("adjust"),
             "_prepare_dflash_draft_block_unchecked": lambda **kw: log("prepare_block"),
             "ForwardBatch": lambda **kw: log("forward_batch") or kw,
             "DFlashVerifyInput": lambda **kw: verify_input,
@@ -404,14 +408,14 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             is_all_greedy=False,
             need_top_k_sampling=False,
             need_top_p_sampling=False,
+            need_min_p_sampling=False,
             temperatures=torch.ones(1, 1),
             top_ks=torch.tensor([20]),
             penalizer_orchestrator=None,
-            step_penalties=None,
-            watermark=None,
             has_custom_logit_processor=False,
-            grammar_mask=None,
+            step_penalties=None,
             logit_bias=None,
+            watermark=None,
             sampling_mask_batch_indices=None,
         )
         info.update(sampling)
@@ -506,8 +510,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "bs 2": dict(seq_lens=torch.tensor([5, 6])),
         }
         sampling = {
-            "logit bias": dict(logit_bias=torch.zeros(1)),
+            "top_p": dict(need_top_p_sampling=True),
+            "top_k": dict(need_top_k_sampling=True),
             "penalties": dict(step_penalties=object()),
+            "logit bias": dict(logit_bias=torch.zeros(1)),
+            "custom logit processor": dict(has_custom_logit_processor=True),
             "watermark": dict(watermark=object()),
             "sampling mask": dict(sampling_mask_batch_indices=[0]),
         }

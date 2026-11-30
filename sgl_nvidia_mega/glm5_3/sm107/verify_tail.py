@@ -14,7 +14,7 @@ SGLANG_READS = {
     "kernels/ops/speculative/eagle.py": ("fill_bonus_tokens_func",),
     "srt/speculative/eagle_worker_common.py": ("eagle_sample", "run_eagle_verify"),
     "srt/speculative/eagle_worker_v2.py": ("run_eagle_verify",),
-    "srt/sampling/sampling_batch_info.py": ("step_penalties",),
+    "srt/sampling/sampling_batch_info.py": ("step_penalties", "logit_bias"),
 }
 
 SEED = 20261116
