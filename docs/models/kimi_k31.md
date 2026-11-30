@@ -107,3 +107,9 @@ same order, only on other streams).
 At TP8 the routed experts of 5 to 7 verify rows (one request at 4 or 5-6 draft tokens)
 copy the MXFP8 plan the routing kernel writes, as at 8 rows, instead of every CTA
 quantizing the FP32 rows (the same bytes; sgl-project/sgl-nvidia-mega#99).
+
+**Tests.** `test/e2e/test_kimi_k31_server.py` compares the megakernel with native SGLang at
+GB300 TP16 (four hosts of four GPUs): GSM8K-200 accuracy and acceptance length, and decode
+speed per user at 2K, 16K and 64K tokens of context, each with a verdict. The setup does
+not fit SGLang's GPU CI runner, so it is not in `test/e2e/ci_models.yaml`: launch each arm by
+hand with the arguments in `test/e2e/kimi_k31_server.py` and run the tests against it.
