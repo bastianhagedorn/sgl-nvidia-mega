@@ -162,8 +162,9 @@ def projection_tactic(kind, batch, device, rows=None):
 
 
 @cache
-def compile_projection(tactic, output_dtype, arch):
-    """Code-only cache; weights, descriptors and activation pointers stay private."""
+def compile_projection(tactic, output_dtype, arch, late_release=False):
+    """Code-only cache; weights, descriptors and activation pointers stay private.
+    ``late_release``: ``SplitKGemm``'s fenced, later release of the dependents."""
 
     def fake(leading, dtype=cutlass.BFloat16):
         shape = tuple(cute.sym_int() for _ in range(3))
@@ -172,7 +173,7 @@ def compile_projection(tactic, output_dtype, arch):
 
     y = fake(0, cutlass.Float32 if output_dtype == torch.float32 else cutlass.BFloat16)
     split = SplitKTactic(*tactic)
-    kernel = SplitKGemm(tactic=split)
+    kernel = SplitKGemm(tactic=split, late_release=late_release)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
     return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
 
@@ -221,7 +222,15 @@ _CPASYNC_LOGGED: set = set()
 class PreparedProjection:
     """Split-K projection with a per-batch tactic table and caller-owned outputs."""
 
-    def __init__(self, weight, policies, *, output_dtype=torch.bfloat16, cpasync=None):
+    def __init__(
+        self,
+        weight,
+        policies,
+        *,
+        output_dtype=torch.bfloat16,
+        cpasync=None,
+        late_release=False,
+    ):
         if weight.dim() != 2 or weight.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
                 f"projection weight must be a BF16/FP16 [N, K] matrix, got "
@@ -236,6 +245,9 @@ class PreparedProjection:
             raise ValueError(f"unsupported projection output dtype {output_dtype}")
         self.weight, self.device = weight, weight.device
         self.output_dtype, self.policies = output_dtype, dict(policies)
+        self.late_release = bool(
+            late_release
+        )  # SplitKGemm late_release (the KDA in-projection)
         self.weight_view = matrix_view(weight)
         self.kernels, self.extra, self.maps = {}, {}, {}
         # ``cpasync``: "mla" / "kda" (the verify projections that opt in) or None
@@ -256,7 +268,7 @@ class PreparedProjection:
         arch, dtype = architecture(self.device), self.output_dtype
         with torch.accelerator.device_index(self.device.index):
             for batch, tactic in self.policies.items():
-                code = compile_projection(tactic, dtype, arch)
+                code = compile_projection(tactic, dtype, arch, self.late_release)
                 self.kernels[batch] = code
                 self.extra[batch] = self.weight_map(tactic[0])
             if self.cpasync_rows and any(b <= self.cpasync_rows for b in self.policies):
