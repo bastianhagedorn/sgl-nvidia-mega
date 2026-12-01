@@ -3,9 +3,10 @@
 """The K3.1 DFlash2 Domino (corrector) draft's megakernel spec, by DFlash line
 (kimi_k31/dcp_dispatch.py).
 
-- Attention DCP 1 at TP16: the DFlash draft chain (``draft/serving.py``), whose head-space
-  attention, head and aux the DCP1 runtime (``dflash/runtime_dcp1.py``) runs; built for its
-  rows (``serving.ROWS``) only, as its own spec would be.
+- Attention DCP 1 at TP16: the min-latency package's DFlash draft chain
+  (``sgl_nvidia_mega.kimi_k31_ml.draft.serving``), whose head-space attention, head and
+  aux its DFlash runtime runs; built for its rows (``serving.ROWS``) only, as its own spec
+  would be.
 - Otherwise: the Domino layer chain (``draft/domino.py``), beside the DCP runtime
   (``dflash/runtime.py``).
 
@@ -21,7 +22,7 @@ import msgspec
 
 from sgl_nvidia_mega.kimi_k31.draft import domino
 
-from ..dcp_dispatch import dcp1
+from ..dcp_dispatch import dcp1, line_module
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +38,8 @@ def _build(model, hf_config, ctx):
     parallel = get_parallel()
     tp = int(parallel.tp_size)
     if dcp1() and tp == 16:
-        from sgl_nvidia_mega.kimi_k31.draft import serving
-
-        line, build = "DFlash draft chain (draft/serving.py)", serving._build
+        serving = line_module("draft.serving")
+        line, build = f"DFlash draft chain ({serving.__name__})", serving._build
         ctx = msgspec.structs.replace(
             ctx, widths=tuple(w for w in ctx.widths if w <= serving.ROWS)
         )

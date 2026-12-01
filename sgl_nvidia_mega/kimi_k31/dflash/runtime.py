@@ -294,7 +294,7 @@ DFLASH_STOCK_BINDINGS = frozenset(
 DFLASH_CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
 # SGLang's corrector sampler, built for the megakernel rollout's sampler to run on: an
 # SGLang without it keeps its own sampler for a corrector draft.
-DFLASH_CORRECTOR_SAMPLER_BINDINGS = frozenset({"corrector_sampler"})
+DFLASH_CORRECTOR_SAMPLER_BINDINGS = frozenset({"corrector_sampler_builder"})
 # SGLang's draft KV ring: the draft forward and SGLang's aux write its block locations.
 DFLASH_RING_BINDINGS = frozenset({"draft_kv_ring"})
 # SGLang's rank-local draft window ring: a new request slot's first round fills its
@@ -665,7 +665,7 @@ class K31DFlashRuntime:
             and DFLASH_CORRECTOR_SAMPLER_BINDINGS <= self.bindings
         ):
             corrector_mk, corrector_why, head_why = build_corrector_sampler(
-                pull("corrector_sampler"), graph_bs=graph_bs
+                pull("corrector_sampler_builder"), graph_bs=graph_bs
             )
             if corrector_mk is not None:
                 # Stages the rollout's layer-independent inputs beside the draft layers.

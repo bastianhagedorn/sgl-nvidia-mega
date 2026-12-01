@@ -336,7 +336,7 @@ class K31DFlashRuntimeCorrectorRollout(K31DFlashRuntimeCorrectorDraft):
     """The v2 draft with SGLang's corrector sampler bound: the runtime returns the
     megakernel corrector sampler for the draft graph, logged in the phase line."""
 
-    EXTRA = K31DFlashRuntimeCorrectorDraft.EXTRA | {"corrector_sampler"}
+    EXTRA = K31DFlashRuntimeCorrectorDraft.EXTRA | {"corrector_sampler_builder"}
     vars().update(
         {
             name: None
@@ -350,12 +350,12 @@ class K31DFlashRuntimeCorrectorRollout(K31DFlashRuntimeCorrectorDraft):
         self.stock = None
 
         def build(*, max_bs):
-            self.calls.append(("corrector_sampler", max_bs))
+            self.calls.append(("corrector_sampler_builder", max_bs))
             self.stock = _tiny_stock(block=self.bindings["block_size"], **self.change)
             return self.stock
 
         self.change = {}
-        self.bindings["corrector_sampler"] = build
+        self.bindings["corrector_sampler_builder"] = build
         _patch_cuda_parts(self)
 
     def test_the_draft_graph_runs_the_megakernel_rollout(self):
@@ -370,7 +370,7 @@ class K31DFlashRuntimeCorrectorRollout(K31DFlashRuntimeCorrectorDraft):
             "accept=sglang broadcast=mk kda_commit=mk "
             "(batch sizes [1, 2, 3, 4, 5, 6, 7, 8])",
         )
-        self.assertIn(("corrector_sampler", 8), self.calls)
+        self.assertIn(("corrector_sampler_builder", 8), self.calls)
         self.assertIsInstance(runtime._sampler, MegakernelCorrectorDraftSampler)
         # the rollout's layer-independent inputs are staged from the draft graph's head
         self.assertEqual(

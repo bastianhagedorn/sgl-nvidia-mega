@@ -4,7 +4,7 @@
 
 ``K31DFlashRuntime.draft_sampler`` returns ``MegakernelCorrectorDraftSampler`` for a
 corrector draft whose rollout ``ClusterRollout`` serves (``rollout_refusals``). It is
-SGLang's ``CorrectorDraftSampler`` (built through the ``corrector_sampler`` binding: the
+SGLang's ``CorrectorDraftSampler`` (built through the ``corrector_sampler_builder`` binding: the
 token table, the context window, the head and the output buffers) with the head and the
 rollout replaced inside the draft graph:
 

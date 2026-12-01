@@ -34,14 +34,16 @@ SPECS = (
         "sgl_nvidia_mega.minimax_m31.spec:SPEC",
     ),
     ("DSparkMiniMaxDraftModel", "sgl_nvidia_mega.minimax_m31.draft:SPEC"),
-    # Kimi K3.1: the DFlash target verify step and the sparse decode step
-    ("KimiK31ForConditionalGeneration", "sgl_nvidia_mega.kimi_k31.spec:SPEC"),
+    # Kimi K3.1: the DFlash target verify step and the sparse decode step. Its specs build
+    # from the line's package: kimi_k31_ml at attention DCP1, kimi_k31 otherwise
+    # (kimi_k31/dcp_dispatch.py)
+    ("KimiK31ForConditionalGeneration", "sgl_nvidia_mega.kimi_k31.line_specs:TARGET_SPEC"),
     # the Kimi K3.1 DFlash drafts: their decoder layers on the megakernel chain. Both
     # architectures share SGLang's DFlash backbone (DFlashDraftModel.forward); they differ
     # only in the proposal head (selector, or the Domino transformer corrector).
-    ("DFlash2DraftModel", "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"),
+    ("DFlash2DraftModel", "sgl_nvidia_mega.kimi_k31.line_specs:DRAFT_SPEC"),
     # the Kimi K3.1 DFlash2 Domino (corrector) draft: its decoder layers on the Domino
-    # chain under attention DCP, on the DFlash draft chain at DCP1 (kimi_k31/dcp_dispatch.py)
+    # chain under attention DCP, on kimi_k31_ml's DFlash draft chain at DCP1
     ("DFlash2DominoDraftModel", "sgl_nvidia_mega.kimi_k31.draft.domino_dispatch:SPEC"),
 )
 

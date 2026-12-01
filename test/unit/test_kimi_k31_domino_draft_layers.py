@@ -21,7 +21,7 @@ def test_plugin_maps_the_domino_draft():
         specs["DFlash2DominoDraftModel"] == "sgl_nvidia_mega.kimi_k31.draft.domino:SPEC"
     )
     # the selector draft keeps its own chain
-    assert specs["DFlash2DraftModel"] == "sgl_nvidia_mega.kimi_k31.draft.serving:SPEC"
+    assert specs["DFlash2DraftModel"] == "sgl_nvidia_mega.kimi_k31.line_specs:DRAFT_SPEC"
 
 
 def test_spec_requirements():
