@@ -45,6 +45,7 @@ def compile_query(tokens, heads, specs, device_index):
 
 
 @cache
+@compile_factory
 def compile_attention(tokens, heads, q, top_k, specs, uv_spec, device_index):
     """``DraftMlaAttention``: ``compile_query``'s arguments, then the window ``indices``
     [tokens, top_k] / ``counts`` [tokens] (int32), W_UV, the value output and the core's
@@ -66,11 +67,12 @@ def compile_attention(tokens, heads, q, top_k, specs, uv_spec, device_index):
     args += (indices, counts, uv, value, cutlass.Float32(1.0), cutlass.Float32(1.0))
     with torch.accelerator.device_index(device_index):
         kernel = DraftMlaAttention(heads, tokens, q=q, top_k=top_k)
-        code = cute.compile(kernel, *args, make_fake_stream())
+        code = cached_compile(kernel, *args, make_fake_stream())
         return prepare_shared_carveout(code, device_index, 100)
 
 
 @cache
+@compile_factory
 def compile_query_head(tokens, heads, specs, device_index):
     """``DraftMlaQueryHead``: ``compile_query``'s arguments, the query BF16 [tokens, heads, 192]."""
     qnorm, kvnorm, qb, uk, kv, slots, qinv, kinv, positions, cos_sin = (
@@ -84,7 +86,7 @@ def compile_query_head(tokens, heads, specs, device_index):
     args = (projected, qnorm, kvnorm, qb, uk, kv, slots, qinv, kinv)
     args += (cutlass.Float32(1e-6), query, positions, cos_sin)
     with torch.accelerator.device_index(device_index):
-        code = cute.compile(DraftMlaQueryHead(heads, tokens), *args, make_fake_stream())
+        code = cached_compile(DraftMlaQueryHead(heads, tokens), *args, make_fake_stream())
         return prepare_shared_carveout(code, device_index, 100)
 
 

@@ -1293,13 +1293,8 @@ class K31DFlashRuntime:
             if deferred:
                 shard = target_lp.finish_deferred_gather(shard)
                 logits_output.next_token_logits = shard
-            adjust_verify_logits(
-                shard,
-                sampling_info=sampling_info,
-                grammar_mask=None,
-                draft_tokens=draft_tokens,
-                has_custom_logit_processor=sampling_info.has_custom_logit_processor,
-            )
+            pipeline = self._target_worker.model_runner.sampling_pipeline
+            pipeline.plan_verify(batch, watermark_full_mask=False).adjust(shard, draft_tokens)
             accept_len, bonus, _ = self._stock_sampled_accept(
                 candidates=draft_tokens,
                 next_token_logits=shard,
