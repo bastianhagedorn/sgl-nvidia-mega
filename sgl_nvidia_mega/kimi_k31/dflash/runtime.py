@@ -53,6 +53,10 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import BINDINGS
 from sglang.srt.layers.dp_attention import require_mlp_sync
 from sglang.srt.lora.layers import unwrap_lora_layer
+from sglang.srt.managers.overlap_utils import (
+    FutureRelayBuffers,
+    offer_future_relay_buffers,
+)
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_batch_info import (
@@ -79,6 +83,7 @@ from sglang.srt.speculative.spec_utils import (
     prepare_mamba_track_for_verify,
 )
 
+from ..sm103.draft.commit_accept import commit_accept, compile_commit_accept
 from .aux_graphs import AuxGraphs
 from .commit import KdaCommit
 from .protocol import DRAFT_CHAINS, NO_DRAFT_CHAIN, offered
@@ -96,6 +101,13 @@ SGLANG_READS = {
     "srt/layers/dp_attention.py": ("require_mlp_sync",),
     "srt/lora/layers.py": ("unwrap_lora_layer",),
     "srt/managers/utils.py": ("GenerationBatchResult",),
+    "srt/managers/overlap_utils.py": (
+        "FutureRelayBuffers",
+        "offer_future_relay_buffers",
+        "adopted",
+        "published_seq_lens",
+        "published_bonus",
+    ),
     "srt/mem_cache/kv/alloc/id_space.py": ("IdSpaceKind", "SLIDING_WINDOW"),
     "srt/mem_cache/kv/alloc/iteration_ids.py": ("write_ids", "reads_from", "bind"),
     "srt/mem_cache/kv/alloc/runner_ids.py": ("plan", "space"),
@@ -122,18 +134,24 @@ SGLANG_READS = {
         "stages_verify_metadata_early",
         "stage_verify_metadata_early",
         "discard_verify_metadata_early",
+        '"forward_embed"',
+        "buffers",
     ),
     "srt/speculative/dflash_info.py": (
         "DFlashVerifyInput",
         "prepare_for_verify",
         "mamba_track_prepared",
     ),
-    "srt/speculative/dflash_utils.py": ("apply_dflash_simulated_acceptance",),
+    "srt/speculative/dflash_utils.py": (
+        "apply_dflash_simulated_acceptance",
+        "pure_draft_prefix_len",
+    ),
     "srt/speculative/dflash_worker_v2.py": (
         "_commit_accept",
         "_is_all_greedy",
         "_resolve_dflash_embedding_module",
         "_append_target_hidden_decode(corrector_locs)",
+        '"draft_graph_tail_hook"',
     ),
     "srt/speculative/draft_worker_common.py": ("make_draft_input_v2",),
     "srt/speculative/spec_info.py": ("SpeculativeAlgorithm",),
@@ -152,7 +170,13 @@ SGLANG_READS = {
         "deferred_argmax",
         "finish_deferred_gather",
     ),
-    "srt/layers/vocab_parallel_embedding.py": ("num_embeddings_per_partition",),
+    "srt/layers/vocab_parallel_embedding.py": (
+        "num_embeddings_per_partition",
+        "shard_indices",
+        "org_vocab_start_index",
+        "use_attn_tp_group",
+    ),
+    "srt/configs/draft_parallel.py": ("tp_group",),
     "srt/models/dflash.py": ("candidate_selector", "draft_config", "top_k"),
     "srt/managers/schedule_batch.py": (
         "ScheduleBatch",
@@ -169,6 +193,8 @@ SGLANG_READS = {
         "temperatures",
         "need_top_k_sampling",
         "need_top_p_sampling",
+        "need_min_p_sampling",
+        "is_all_greedy",
     ),
     "srt/sampling/sampling_pipeline.py": (
         "VerifyRoute",
@@ -338,7 +364,15 @@ class K31DFlashRuntime:
         self._aux_overlap = False
         self._join_aux = lambda: None
         self._stock_sampled_accept = None
+        self._sampled_declined: set = set()  # causes logged once (_accept)
         self._commit_state = None
+        # The scheduler's future relay, which the KDA commit scatters into (draft_sampler).
+        self._relay: Optional[FutureRelayBuffers] = None
+        # Batch sizes whose draft graph writes the verify block into the verify graph's
+        # input_ids buffer (draft_graph_tail_hook), so no eager copy and no re-fill.
+        self._draft_tokens_in_graph: set = set()
+        self._relay_armed = False  # a round marked tensors published
+        self._relay_confirmed = False  # SGLang consumed a round's marks (logged once)
         # Why no round runs here; draft_sampler clears it once it picks the phases.
         self._stock_reason = (
             "no draft cuda graph (the worker asks for the draft sampler only when it "
@@ -395,16 +429,26 @@ class K31DFlashRuntime:
         width = self._candidate_width()
         if width is None:
             return None
+        pool = self._candidate_pool()
         lm_head = unwrap_lora_layer(self._target_model.lm_head)
         if not built.prepare_sampled_accept(
             vocab_size=int(target_lp.vocab_size),
             softcap=target_lp.final_logit_softcapping or None,
             shard_width=int(lm_head.num_embeddings_per_partition),
+            vocab_start=int(lm_head.shard_indices.org_vocab_start_index),
             seed=int(torch.initial_seed()),
             topk=width,
+            pool=pool,
+            # The corrector's leading uncorrected rows (SGLang's num_unary_slots).
+            unary=int(self.draft_model.draft_config.pure_draft_prefix_len or 0)
+            if pool
+            else 0,
         ):
             return None
         self._arm_plain_deferral("sampled accept")
+        # The committed block after this accept (``commit_accept``): compiled with the build, not in a step.
+        index = self.device.index if self.device.index is not None else 0
+        compile_commit_accept(int(self.block_size), index)
         return built
 
     def _candidate_width(self) -> Optional[int]:
@@ -416,6 +460,11 @@ class K31DFlashRuntime:
         if self._corrector is not None:
             return int(get_spec().speculative_domino_candidate_pool_size) or None
         return None
+
+    def _candidate_pool(self) -> bool:
+        """Whether the candidates are the corrector's block-shared pool (every proposed
+        row of a request draws from the same ids) rather than a selector's per-row top-k."""
+        return self.selector is None and self._corrector is not None
 
     def _plain_deferral_refused(self, consumer: str) -> bool:
         target_lp = self._target_logits_processor
@@ -476,6 +525,31 @@ class K31DFlashRuntime:
         self._embed_module = unwrap_lora_layer(
             _resolve_dflash_embedding_module(self.draft_model, self._target_model)
         )
+        # The draft block is [bonus, mask x (block - 1)] (_prepare_dflash_draft_block): its
+        # mask rows are one constant, and the draft graph embeds the bonus row itself (the
+        # runner stages no input_embeds for a draft model with forward_embed).
+        # forward_embed runs in the draft's TP scope (draft_tp_context): its all-reduce must
+        # be the full TP group the embedding's vocab shards span.
+        _require(
+            self._draft_parallel_layout.tp_group is None
+            and not getattr(self._embed_module, "use_attn_tp_group", False),
+            "the in-graph draft embedding needs the draft on the target's TP group "
+            "and the embedding sharded over it",
+        )
+        # Computed once: a weight update that rewrites the mask row would need it rebuilt.
+        with torch.no_grad():
+            mask_ids = torch.full(
+                (int(self.block_size) - 1,),
+                int(self._mask_token_id),
+                dtype=torch.long,
+                device=self.device,
+            )
+            self._mask_rows = self._scaled(self._embed_module(mask_ids))
+        self.draft_model.forward_embed = self._embed_block
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH draft embedding inside the draft graph (constant mask rows)"
+            )
         self._aux = AuxGraphs(
             megakernel_aux=self._aux_chain,
             draft_model=self.draft_model,
@@ -533,6 +607,17 @@ class K31DFlashRuntime:
             if kda_mk or not self._stock
             else pull("update_target_mamba_state_after_verify")
         )
+        if kda_mk and reason is None:
+            # The KDA commit also writes each request's new length and bonus token to the
+            # scheduler's relay rows (the FutureMap adopts the buffers when it is built,
+            # after this), so its publish and stash skip their two scatter launches.
+            self._relay = FutureRelayBuffers(
+                req_pool_size=self._target_worker.model_runner.req_to_token_pool.req_to_token.shape[
+                    0
+                ],
+                device=self.device,
+            )
+            offer_future_relay_buffers(self._relay)
         self._stock_reason = reason
         if reason is not None:
             self._decline_all(reason)
@@ -672,8 +757,12 @@ class K31DFlashRuntime:
         # SGLang's sampled accept serves what the megakernel's does not.
         if self._stock_sampled_accept is not None:
             return None
-        if sampling_info.need_top_k_sampling or sampling_info.need_top_p_sampling:
-            return "top-k/top-p"
+        if (
+            sampling_info.need_top_k_sampling
+            or sampling_info.need_top_p_sampling
+            or sampling_info.need_min_p_sampling
+        ):
+            return "top-k/top-p/min-p"
         # The megakernel sampled accept accepts per token.
         if self._block_verification:
             return "block verification of a sampled batch"
@@ -741,7 +830,7 @@ class K31DFlashRuntime:
             batch, block, logits_output, sampling_info, selector_sample, bs=bs
         )
         new_seq_lens = self._commit(
-            batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens
+            batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens, bonus
         )
         # Before the aux: the next round's host reads the lengths without waiting on it.
         if on_publish is not None:
@@ -808,7 +897,58 @@ class K31DFlashRuntime:
                 torch.empty((cap, block), dtype=torch.long, device=device),
                 torch.empty((cap,), dtype=torch.int32, device="cpu"),
             )
-        return tuple(buf[:bs] for buf in bufs)
+        out = [buf[:bs] for buf in bufs]
+        if bs in self._draft_tokens_in_graph:
+            out[3] = self._verify_block_buffer(bs)
+        return tuple(out)
+
+    def _verify_block_buffer(self, bs: int) -> Optional[torch.Tensor]:
+        """The verify graph's input_ids buffer as [bs, block], or None (no verify graph)."""
+        runner = self._target_worker.model_runner.decode_cuda_graph_runner
+        buffers = getattr(runner, "buffers", None)
+        block_size = int(self.block_size)
+        if buffers is None or buffers.input_ids.shape[0] < bs * block_size:
+            return None
+        return buffers.input_ids[: bs * block_size].view(bs, block_size)
+
+    def draft_graph_tail_hook(self, runner, out, forward_batch, num_tokens) -> None:
+        """Captured at the end of each draft graph, after the sampler's tail hook: the verify
+        block [bonus, the draft's tokens] written straight into the verify graph's input_ids
+        buffer, which the verify then reads in place (the round's draft_tokens)."""
+        del runner, out
+        block_size = int(self.block_size)
+        bs = num_tokens // block_size
+        dst = self._verify_block_buffer(bs)
+        if dst is None:
+            return
+        bonus = forward_batch.input_ids.view(bs, block_size)[:, 0]
+        draft_next = (
+            self._draft_sampler().out[: bs * (block_size - 1)].view(bs, block_size - 1)
+        )
+        if not try_small_copy([dst[:, 0], dst[:, 1:]], [bonus, draft_next]):
+            dst[:, 0].copy_(bonus)
+            dst[:, 1:].copy_(draft_next)
+        if not self._draft_tokens_in_graph and self._target_tp_rank == 0:
+            logger.info("DFLASH draft graph writes the verify block in place")
+        self._draft_tokens_in_graph.add(bs)
+
+    def _scaled(self, embedding: torch.Tensor) -> torch.Tensor:
+        if self._noise_embed_scale != 1.0:
+            return embedding * self._noise_embed_scale
+        return embedding
+
+    def _embed_block(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """The draft model's ``forward_embed``, inside the draft graph: the bonus rows'
+        lookup (one row per request, one all-reduce) and the constant mask rows."""
+        block_size = int(self.block_size)
+        _require(
+            input_ids.numel() % block_size == 0,
+            f"forward_embed takes whole draft blocks, got {input_ids.numel()} ids",
+        )
+        bonus = self._scaled(self._embed_module(input_ids[::block_size].contiguous()))
+        bs = bonus.shape[0]
+        rows = torch.cat((bonus[:, None], self._mask_rows.expand(bs, -1, -1)), dim=1)
+        return rows.view(bs * block_size, -1)
 
     def _prepare_block(self, batch, *, bs) -> _DraftBlock:
         """The draft block's ids, positions, verify slots and embeddings, the draft's
@@ -831,10 +971,6 @@ class K31DFlashRuntime:
             cache_loc_out=verify_out_cache_loc_2d,
             mask_token_id=int(self._mask_token_id),
         )
-        noise_embedding = self._embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
         iteration_ids = target_runner.runner_ids.plan(
@@ -895,7 +1031,6 @@ class K31DFlashRuntime:
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
             positions=positions,
-            input_embeds=input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
@@ -992,6 +1127,8 @@ class K31DFlashRuntime:
         selector_sample = (
             (sampler.candidate_out[:bs], sampler.q_out[:bs]) if sampled else None
         )
+        if bs in self._draft_tokens_in_graph:
+            return selector_sample  # the graph wrote the verify block (draft_graph_tail_hook)
         draft_tokens, block_ids = block.draft_tokens, block.block_ids
         # try_small_copy declines what it cannot copy in one launch.
         if not (
@@ -1084,8 +1221,7 @@ class K31DFlashRuntime:
         if (
             sampled is not None
             and deferred
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_top_p_sampling
+            and self._megakernel_sampled_unfit(sampling_info) is None
             and sampled.sampled_accept_fits(bs, shard)
         ):
             # The megakernel's, armed with the deferral, reads the shard and samples on
@@ -1097,11 +1233,34 @@ class K31DFlashRuntime:
                 candidates=draft_tokens,
                 candidate_ids=selector_candidate_ids,
                 q_rows=selector_q_rows,
+                # A corrector's rows all carry the block-shared pool (its build serves no
+                # unary row), so row 0 is the pool.
+                pool=selector_candidate_ids[:, 0] if self._candidate_pool() else None,
             )
             logits = None
+            # The committed block in one launch (the five ops of _commit_accept), on the accept's outputs;
+            # also the new lengths (_commit's cast and add).
+            out_tokens, commit_lens, new_seq_lens = commit_accept(
+                draft_tokens, accept_len, bonus, prefix_lens
+            )
         else:
-            # SGLang's (top-k/top-p, block verification) on the gathered logits, as its
-            # round: the shard gathered, the adjustments (none: _unserved), the accept.
+            if (
+                sampled is not None
+            ):  # the megakernel's was built but does not serve this batch: say why, once
+                why = self._megakernel_sampled_unfit(sampling_info) or (
+                    "no deferred shard"
+                    if not deferred
+                    else "a batch the build does not fit"
+                )
+                declined = self.__dict__.setdefault("_sampled_declined", set())
+                if why not in declined:
+                    declined.add(why)
+                    logger.info(
+                        "DFLASH sampled accept: SGLang's for this batch (%s)", why
+                    )
+            # SGLang's (top-k/top-p, block verification, a build that declined, e.g. a
+            # corrector's unary rows) on the gathered logits, as its round: the shard
+            # gathered, the adjustments (none: _unserved), the accept.
             _require(
                 self._stock_sampled_accept is not None,
                 "a verify shard the megakernel sampled accept does not take",
@@ -1128,9 +1287,10 @@ class K31DFlashRuntime:
             if self._broadcast is not None:
                 self._broadcast(accept_len, bonus)
             target_predict, logits = None, shard
-        out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
-        new_seq_lens = None
+            out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
+            new_seq_lens = None
         if SIMULATE_ACC_LEN > 0:
+            # The forced lengths rewrite commit_lens; with a new_seq_lens buffer the kernel rewrites it too.
             new_seq_lens = apply_dflash_simulated_acceptance(
                 candidates=draft_tokens,
                 target_predict=target_predict,
@@ -1148,33 +1308,103 @@ class K31DFlashRuntime:
             )
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
 
-    def _commit(self, batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens):
+    def _megakernel_sampled_unfit(self, sampling_info) -> Optional[str]:
+        """Why the megakernel sampled accept does not serve this sampled batch, or None (host flags only, no
+        device read). The kernels divide by each row's temperature and sample the full softmax, so:
+        - greedy rows: SGLang turns a temperature below 1e-6 into top_k = 1 at temperature 1.0
+          (sampling_params.py), so any greedy row sets need_top_k_sampling; an all-greedy batch never reaches
+          here (it takes the greedy accept), and is_all_greedy is checked as well so a row of temperature 0 never
+          reaches 1 / T;
+        - top-k / top-p / min-p: SGLang's accept truncates the distribution (need_truncated_sampling); the
+          megakernel's does not."""
+        if sampling_info.is_all_greedy:
+            return "greedy rows (temperature 0)"
+        if sampling_info.need_top_k_sampling:
+            return "top-k (greedy rows: SGLang serves temperature 0 as top_k = 1)"
+        if sampling_info.need_top_p_sampling:
+            return "top-p"
+        if sampling_info.need_min_p_sampling:
+            return "min-p"
+        return None
+
+    def _commit(
+        self, batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens, bonus=None
+    ):
         """The recurrent-state commit of the accepted steps; returns the new lengths."""
         prefix_lens = block.prefix_lens
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if not self._recurrent_commit:
             return new_seq_lens
-        self._commit_state(
-            batch=batch,
-            seq_lens_pre_verify=seq_lens_pre_verify,
-            seq_lens_post_verify=new_seq_lens,
-            commit_lens=commit_lens,
-        )
+        if self._commit_state == self._commit_on_megakernel:
+            self._commit_on_megakernel(
+                batch=batch,
+                seq_lens_pre_verify=seq_lens_pre_verify,
+                seq_lens_post_verify=new_seq_lens,
+                commit_lens=commit_lens,
+                bonus=bonus,
+            )
+        else:
+            self._commit_state(
+                batch=batch,
+                seq_lens_pre_verify=seq_lens_pre_verify,
+                seq_lens_post_verify=new_seq_lens,
+                commit_lens=commit_lens,
+            )
         return new_seq_lens
 
     def _commit_on_megakernel(
-        self, *, batch, seq_lens_pre_verify, seq_lens_post_verify, commit_lens
+        self,
+        *,
+        batch,
+        seq_lens_pre_verify,
+        seq_lens_post_verify,
+        commit_lens,
+        bonus=None,
     ) -> None:
-        """The KDA commit, as SGLang's update_target_mamba_state_after_verify."""
+        """The KDA commit, as SGLang's update_target_mamba_state_after_verify; with an
+        adopted relay it also writes the new lengths and bonus tokens there, and marks
+        them published (the very tensors SGLang's publish and stash receive)."""
+        relay = self._relay_for_round(bonus, seq_lens_post_verify)
         _require(
             self._kda._megakernel_kda_commit(
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 commit_lens=commit_lens,
+                relay=relay,
+                bonus=bonus,
             ),
             "the KDA commit declined the target's recurrent state",
         )
+        if relay is not None:
+            relay.published_seq_lens = seq_lens_post_verify
+            relay.published_bonus = bonus
+
+    def _relay_for_round(self, bonus, new_seq_lens) -> Optional[FutureRelayBuffers]:
+        relay = self._relay
+        # An empty batch: publish / stash return before consuming any mark.
+        if relay is None or not relay.adopted or bonus is None or bonus.numel() == 0:
+            return None
+        if bonus.dtype != torch.int64 or new_seq_lens.dtype != torch.int64:
+            return None
+        if relay.published_seq_lens is not None or relay.published_bonus is not None:
+            # The previous round's marks were not consumed by SGLang's publish / stash.
+            relay.published_seq_lens = relay.published_bonus = None
+            self._relay = None
+            if self._target_tp_rank == 0:
+                logger.info(
+                    "DFLASH future relay: marks not consumed; the relay scatter is off"
+                )
+            return None
+        if self._relay_armed and not self._relay_confirmed:
+            self._relay_confirmed = True
+            if self._target_tp_rank == 0:
+                logger.info(
+                    "DFLASH future relay: publish and stash skip their scatters "
+                    "(the KDA commit writes the rows)"
+                )
+        self._relay_armed = True
+        return relay
 
     def _append_aux(
         self, block: _DraftBlock, logits_output, commit_lens, *, bs, req_pool_indices
