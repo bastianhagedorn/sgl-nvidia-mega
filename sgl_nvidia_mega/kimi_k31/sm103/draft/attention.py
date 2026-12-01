@@ -47,6 +47,8 @@ def compile_attention(tokens, heads, q, top_k, specs, uv_spec, device_index):
     """``DraftMlaAttention``: ``compile_query``'s arguments, then the window ``indices``
     [tokens, top_k] / ``counts`` [tokens] (int32), W_UV, the value output and the core's
     bmm1 / bmm2 scales."""
+    import cutlass.cute as cute  # local: this compile must not depend on the module-level import
+
     qnorm, kvnorm, qb, uk, kv, slots, qinv, kinv, positions, cos_sin = (
         fake(shape, stride, dtype, 4 if dtype in (torch.float32, torch.int32) else 16)
         if dtype != torch.int64
@@ -71,6 +73,8 @@ def compile_attention(tokens, heads, q, top_k, specs, uv_spec, device_index):
 @cache
 def compile_query_head(tokens, heads, specs, device_index):
     """``DraftMlaQueryHead``: ``compile_query``'s arguments, the query BF16 [tokens, heads, 192]."""
+    import cutlass.cute as cute  # local: this compile must not depend on the module-level import
+
     qnorm, kvnorm, qb, uk, kv, slots, qinv, kinv, positions, cos_sin = (
         fake(shape, stride, dtype, 4 if dtype in (torch.float32, torch.int32) else 16)
         if dtype != torch.int64
