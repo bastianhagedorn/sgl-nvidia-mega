@@ -80,13 +80,26 @@ def _smem(dtype, size, alignment, layout=None):
     return cute_ext.allocate(dtype, cute.AddressSpace.smem, layout, alignment=alignment)
 
 
+@dsl_user_op
+def _fenced_launch_dependents(*, loc=None, ip=None):
+    """Acquire-release fence then trigger, one asm block so nothing separates them."""
+    llvm.inline_asm(
+        None, [], "fence.acq_rel.gpu;\n\tgriddepcontrol.launch_dependents;", "~{memory}",
+        has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip,
+    )  # fmt: skip
+
+
 class SplitKGemm:
     """BF16 GEMM with a cluster-local split-K reduction; ``a_map`` is the device
     address of A's tensor map (box {64, mma_m}, 128-byte swizzle)."""
 
-    def __init__(self, *, tactic: SplitKTactic, release: bool = True):
-        """``release=False``: no trigger at all, so a dependent launches only when this grid has
-        completed (a later kernel in the chain reads the output before its own PDL wait)."""
+    def __init__(self, *, tactic: SplitKTactic, late_release: bool = False, release: bool = True):
+        """``late_release``: the weight warp, after issuing its weight stages, waits for this grid's
+        own predecessors and releases the dependents behind ``fence.acq_rel.gpu`` instead of at
+        once, so a dependent whose CTAs would otherwise launch early and park beside this GEMM's
+        (the KDA core after the KDA in-projection) starts later and runs shorter. Rows unchanged."""
+        self.late_release = bool(late_release)
         self.release = bool(release)
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
@@ -234,7 +247,10 @@ class SplitKGemm:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(self.release):
+        if cutlass.const_expr(self.late_release):
+            cute.arch.griddepcontrol_wait()
+            _fenced_launch_dependents()
+        elif cutlass.const_expr(self.release):
             cute.arch.griddepcontrol_launch_dependents()
         self.drain(bar_empty, empty_phase, k_tile_count)
 
