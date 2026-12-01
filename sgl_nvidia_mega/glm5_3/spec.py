@@ -59,6 +59,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     _HOST_SPEC = "sglang.srt.megakernels.spec"
 
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE, ll
+from sgl_nvidia_mega.glm5_3.dp import TP_SIZES as DP_TP_SIZES
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS
 from sgl_nvidia_mega.glm5_3.profile import ACCEPTED
 from sgl_nvidia_mega.glm5_3.profile import MAX_ROWS as SPEC_MAX_ROWS
@@ -141,6 +142,8 @@ SGLANG_READS = {
         "disable_cuda_graph",
         "disable_decode_cuda_graph",
         "speculative_use_rejection_sampling",
+        # ep_reasons
+        "ep_size",
     ),
 }
 
@@ -254,7 +257,7 @@ REQUIREMENTS = Requirements(
     # ones on SM107, picked by targets.py);
     # TP16 runs glm5_3/sm107, on SM107 only
     isas=frozenset({"sm_103", "sm_107"}),
-    tp_sizes=frozenset(tp for tp, _ in ACCEPTED) | {SM107_TP_SIZE},
+    tp_sizes=frozenset(tp for tp, _ in ACCEPTED) | {SM107_TP_SIZE} | DP_TP_SIZES,
     resident_blocks=RESIDENT_BLOCKS,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=decode_graph_backends(),
@@ -503,15 +506,29 @@ def pd_reasons(cfg) -> list[str]:
     ]
 
 
+def ep_reasons(cfg) -> list[str]:
+    """Expert parallelism is served only with DP attention (glm5_3/dp)."""
+    ep = int(getattr(cfg, "ep_size", None) or 1)
+    if ep > 1:
+        return [f"expert parallelism (EP {ep}) is served with DP attention only"]
+    return []
+
+
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    # before the TP-size branches: DP attention runs at TP sizes they also use
+    if dp.is_dp_attention(cfg):
+        return dp.config_reasons(cfg, hf_config)
     if cfg.tp_size == SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
-        return sm107.config_reasons(cfg, hf_config)
+        return ep_reasons(cfg) + sm107.config_reasons(cfg, hf_config)
     from sgl_nvidia_mega.glm5_3 import runtime
 
     reasons = (
-        pinned_reasons(cfg, SERVER_ARGS, ENV)
+        ep_reasons(cfg)
+        + pinned_reasons(cfg, SERVER_ARGS, ENV)
         + toolchain_reasons()
         + binding_reasons()
         + runtime.slot_reasons()
@@ -530,6 +547,10 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 
 
 def _model_disable_reasons(model, hf_config) -> list[str]:
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        return dp.model_reasons(model)
     if _tp_size() == SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -540,6 +561,10 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        return dp.build_target(model, hf_config, ctx)
     if _tp_size() == SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -561,8 +586,13 @@ SPEC = MegakernelSpec(
             Feature.MULTI_NODE_TP,
             # HiCache: the covered steps read only the running requests' device KV pages
             Feature.KV_OFFLOAD,
-            # the TP4 and TP8 decode roles of a PD-disaggregated deployment (pd_reasons)
+            # the TP4 and TP8 decode roles of a PD-disaggregated deployment (pd_reasons),
+            # and the DP-attention decode role (glm5_3/dp)
             Feature.PD_DISAGGREGATION,
+            # DP attention with an expert-parallel MoE (glm5_3/dp; the TP branches
+            # refuse expert parallelism: ep_reasons)
+            Feature.DP_ATTENTION,
+            Feature.EXPERT_PARALLEL,
         }
     ),
     numerics=NUMERICS,
