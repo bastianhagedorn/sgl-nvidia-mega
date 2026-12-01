@@ -11,6 +11,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 import torch
@@ -247,6 +248,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     adjust=lambda logits, draft_tokens: log("adjust")
                 )
             ),
+            decode_cuda_graph_runner=None,
         )
         self.verify_out = types.SimpleNamespace(
             logits_output=types.SimpleNamespace(
@@ -317,6 +319,10 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                 or (torch.tensor([2], dtype=torch.int32), torch.tensor([9]), None)
             ),
             "update_target_mamba_state_after_verify": lambda **kw: log("sglang_commit"),
+            # no corrector draft (K31DFlashRuntimeCorrector binds one)
+            "corrector": None,
+            "corrector_context": None,
+            "corrector_cold_start": False,
         }
         self.graphs = graphs = types.SimpleNamespace(
             graph=types.SimpleNamespace(
@@ -338,6 +344,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         kda_state.start()
         self.addCleanup(kda_state.stop)
         self.accept_inputs = []
+        self.mk_aux_window = False  # K31DFlashRuntimeCorrector: log the window locs too
 
         # SGLang's prepare_for_verify makes the verify input the batch's spec_info.
         def prepare_for_verify(batch, *a, **kw):
@@ -399,7 +406,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         log = self.calls.append
         runtime.draft_sampler(lm_head="lm_head")
         runtime._kda._megakernel_kda_commit = lambda **kw: log("kda_commit") or True
-        runtime._aux._append_target_hidden_megakernel = lambda **kw: log("draft_aux")
+        runtime._aux._append_target_hidden_megakernel = lambda **kw: log(
+            ("draft_aux", kw.get("corrector_locs") is not None)
+            if self.mk_aux_window
+            else "draft_aux"
+        )
         return runtime
 
     def _batch(self, **sampling):
@@ -430,6 +441,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             has_grammar=False,
             return_logprob=False,
             can_run_decode_cuda_graph=True,
+            forward_mode=types.SimpleNamespace(is_idle=lambda: False),
         )
 
     def _round(self, runtime, batch):
@@ -500,6 +512,129 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         self.assertEqual([c[0] for c in accepts], ["accept_block"])
         self.assertIn("deferred_argmax", self.calls)
         self.assertNotIn("simulate", self.calls)  # SGLang's accept simulates itself
+
+    def test_the_verify_metadata_is_staged_beside_the_draft(self):
+        """A target verify runner that stages its metadata early gets the block's own
+        verify inputs right after the draft launch, before the verify, and the callable
+        that rebuilds the track indices (run by the stage on its side stream); the event
+        it waits on is recorded once the block is prepared."""
+        log = self.calls.append
+        staged = []
+        self.bindings[
+            "target_worker"
+        ].model_runner.decode_cuda_graph_runner = types.SimpleNamespace(
+            stages_verify_metadata_early=True,
+            # The stage runs the track build on its side stream (here: at once).
+            discard_verify_metadata_early=lambda: log("discard"),
+            stage_verify_metadata_early=lambda **kw: (
+                log("stage")
+                or staged.append(
+                    dict(
+                        kw,
+                        mamba_track_indices=kw["mamba_track_build"]()
+                        if kw.get("mamba_track_build")
+                        else None,
+                    )
+                )
+                or True
+            ),
+        )
+
+        class _Event:
+            def record(self):
+                log("inputs_ready")
+
+        track = torch.tensor([7])
+
+        def prepare_track(batch):
+            log("track")
+            batch.mamba_track_indices = track
+
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+        ):
+            runtime = self._runtime()
+            del self.calls[:]
+            batch = self._batch(is_all_greedy=True)
+            self._round(runtime, batch)
+        names = [c for c in self.calls if isinstance(c, str)]
+        # The stage rebuilds the track indices (once), after the draft launch.
+        self.assertLess(names.index("stage"), names.index("track"))
+        self.assertEqual(names.count("track"), 1)
+        self.assertIs(staged[0]["mamba_track_indices"], track)
+        self.assertLess(names.index("inputs_ready"), names.index("draft_forward"))
+        self.assertLess(names.index("draft_forward"), names.index("stage"))
+        self.assertLess(names.index("stage"), names.index("verify"))
+        (kw,) = staged
+        self.assertIs(kw["seq_lens"], batch.seq_lens)
+        self.assertIs(kw["req_pool_indices"], batch.req_pool_indices)
+        self.assertEqual(kw["max_seq_len"], int(batch.seq_lens_cpu.max()))
+        # Without host lengths the verify (and so the stage) reads the reserved ones.
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+        ):
+            batch = self._batch(is_all_greedy=True)
+            batch.seq_lens_cpu = None
+            batch.spec_info.nxt_kv_lens_cpu = torch.tensor([21])
+            batch.spec_info.nxt_kv_lens_sum = 21
+            self._round(runtime, batch)
+        self.assertEqual(staged[-1]["max_seq_len"], 21 - self.BLOCK)
+        # An idle batch rebuilds no track indices early (as prepare_for_verify): the
+        # stage carries none and the verify input rebuilds as usual.
+        inputs, verify_input_of = [], self.rt.DFlashVerifyInput
+        del self.calls[:]
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+            mock.patch.object(
+                self.rt,
+                "DFlashVerifyInput",
+                lambda **kw: inputs.append(kw) or verify_input_of(**kw),
+            ),
+        ):
+            batch = self._batch(is_all_greedy=True)
+            batch.forward_mode = types.SimpleNamespace(is_idle=lambda: True)
+            self._round(runtime, batch)
+        self.assertNotIn("track", self.calls)
+        self.assertIsNone(staged[-1]["mamba_track_indices"])
+        self.assertFalse(inputs[-1]["mamba_track_prepared"])
+        # A staged build tells the verify input to skip its rebuild.
+        with (
+            mock.patch.object(torch.cuda, "Event", _Event),
+            mock.patch.object(self.rt, "prepare_mamba_track_for_verify", prepare_track),
+            mock.patch.object(
+                self.rt,
+                "DFlashVerifyInput",
+                lambda **kw: inputs.append(kw) or verify_input_of(**kw),
+            ),
+        ):
+            self._round(runtime, self._batch(is_all_greedy=True))
+        self.assertTrue(inputs[-1]["mamba_track_prepared"])
+        self.assertNotIn("discard", self.calls)
+        # A verify that falls back to eager after the stage never takes it: the round
+        # orders the main stream after the stage before the verify reads its track ids.
+        verify_input = self.rt.DFlashVerifyInput()
+        graph_prepare = verify_input.prepare_for_verify
+        verify_input.prepare_for_verify = lambda *a, **k: (
+            graph_prepare(*a, **k)[0],
+            False,
+        )
+        del self.calls[:]
+        try:
+            with (
+                mock.patch.object(torch.cuda, "Event", _Event),
+                mock.patch.object(
+                    self.rt, "prepare_mamba_track_for_verify", prepare_track
+                ),
+            ):
+                self._round(runtime, self._batch(is_all_greedy=True))
+        finally:
+            verify_input.prepare_for_verify = graph_prepare
+        names = [c for c in self.calls if isinstance(c, str)]
+        self.assertLess(names.index("stage"), names.index("discard"))
+        self.assertLess(names.index("discard"), names.index("verify"))
 
     def test_rounds_it_does_not_serve_go_to_sglang_before_any_launch(self):
         runtime = self._runtime()
@@ -697,14 +832,27 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         )
 
     def test_no_recurrent_commit_and_a_domino_draft_follow_sglangs_round(self):
+        if not self.STOCK:
+            self.skipTest(
+                "without SGLang's phases a draft off the chain's head runs SGLang's round"
+            )
         self.bindings["need_mamba_verify_commit"] = False
+        # A GRU Domino draft has no selector, so no MK head; its own sampler proposes
+        # greedy picks and draws no q.
         self.bindings["draft_model"].draft_config.is_domino = True
+        self.chain.draft_head_requests = ()
+        self.bindings["draft_sampler"].sampling_enabled = False
         runtime = self._runtime()
         del self.calls[:]
+        # SGLang's round verifies a sampled batch of such a draft with its target-only
+        # sampled verify (no bound member): handed back before any launch.
         out, _ = self._round(runtime, self._batch())
+        self.assertIsNone(out)
+        self.assertEqual(self.calls, [])
+        # A greedy batch takes the greedy accept here, with no KDA commit.
+        out, _ = self._round(runtime, self._batch(is_all_greedy=True))
         self.assertIsNotNone(out)
         self.assertNotIn("kda_commit", self.calls)
-        # SGLang's round accepts a Domino draft greedily, sampled batch or not.
         self.assertNotIn("sampled_accept", self.calls)
         self.assertIn("deferred_argmax", self.calls)
 
@@ -886,6 +1034,159 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         del self.calls[:]
         self.assertEqual(self._round(runtime, batch), (None, []))
         self.assertEqual(self.calls, [])
+
+
+class K31DFlashRuntimeCorrector(K31DFlashRuntimeRound):
+    """A Domino transformer-corrector draft (no selector) on the draft chain: the draft
+    layers on the megakernel inside SGLang's draft graph with the corrector's own
+    rollout; SGLang's aux, which also appends the committed rows to the corrector's
+    window; SGLang's sampled accept with the rollout's candidates and q (the megakernel
+    accept serves only 16 or 32 candidates), then the megakernel's rank-0 broadcast;
+    the megakernel KDA commit."""
+
+    def setUp(self):
+        super().setUp()
+        if not self.rt._SERVES_CORRECTOR:
+            self.skipTest("this SGLang binds no corrector state")
+        log = self.calls.append
+        self.chain.draft_head_requests = ()  # the chain's head serves selectors only
+        self.spec.speculative_domino_candidate_pool_size = 2048
+        self.bindings["draft_model"] = types.SimpleNamespace(
+            candidate_selector=None,
+            draft_config=types.SimpleNamespace(is_domino=True),
+        )
+        self.bindings["corrector"] = object()
+        self.bindings["corrector_context"] = types.SimpleNamespace(
+            verify_locs=lambda req_pool_indices, positions, commit_lens: (
+                log(("corrector_locs", tuple(positions.shape)))
+                or torch.zeros(positions.numel(), dtype=torch.int64)
+            ),
+            start_windows=lambda reqs, generation: log("start_windows"),
+        )
+        self.bindings["append_target_hidden_decode"] = lambda **kw: log(
+            ("sglang_aux", kw["corrector_locs"] is not None)
+        )
+        self.mk_aux_window = (
+            True  # _runtime's MK aux fake logs whether the window rides along
+        )
+        self.bindings["draft_sampler"].candidate_out = torch.zeros(8, 7, 2048)
+        self.bindings["draft_sampler"].q_out = torch.zeros(8, 7, 2048)
+
+    def test_init_builds_no_megakernel_accept_for_the_pool(self):
+        """The pool's 2048 candidates are not a width the megakernel accept serves:
+        it declines; the broadcast is built for SGLang's accept; no head attaches."""
+        self.target.prepare_sampled_accept = lambda **kw: (
+            self.calls.append(("prepare_sampled", kw["topk"])) or False
+        )
+        runtime = self._runtime()
+        self.assertEqual(
+            self.calls,
+            [
+                ("agree", "DFlash draft chain offers"),
+                ("prepare_sampled", 2048),
+                "prepare_bcast",
+            ],
+        )
+        self.assertIsNone(runtime._megakernel_sampled)
+        # The megakernel aux serves the rows and appends the corrector's window too.
+        self.assertEqual(runtime._aux_rows, frozenset({self.BLOCK}))
+        self.assertIsNotNone(runtime._broadcast)
+
+    def test_a_sampled_corrector_round(self):
+        self.target.prepare_sampled_accept = lambda **kw: False
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch())
+        self.assertEqual(
+            self.calls,
+            [
+                "prepare_block",
+                "embed",
+                "compact_lens",
+                "compact_bound",
+                "compact_rebuild",
+                "forward_batch",
+                "bind",
+                "stage_sglang_sampler",
+                "draft_forward",
+                "prepare_verify",
+                "verify",
+                "is_deferred_shard",
+                "gather",
+                "adjust",
+                "sglang_sampled_accept",
+                "rank0_broadcast",
+                "simulate",
+                "kda_commit",
+                "publish",
+                ("corrector_locs", (1, self.BLOCK)),
+                ("draft_aux", True),
+            ],
+        )
+
+    def test_a_greedy_corrector_round_takes_the_greedy_accept(self):
+        self.target.prepare_sampled_accept = lambda **kw: False
+        runtime = self._runtime()
+        del self.calls[:]
+        self._round(runtime, self._batch(is_all_greedy=True))
+        self.assertIn("deferred_argmax", self.calls)
+        self.assertNotIn("sglang_sampled_accept", self.calls)
+        self.assertEqual(self.calls[-1], ("draft_aux", True))
+
+    def test_a_sampled_round_whose_draft_draws_no_q_goes_to_sglang(self):
+        """A corrector with no candidate pool draws no q: no megakernel accept is asked
+        for; SGLang's round verifies a sampled batch with its target-only sampled
+        verify, so the runtime hands the round back before any launch; greedy rounds
+        stay here."""
+        self.spec.speculative_domino_candidate_pool_size = 0
+        self.bindings["draft_sampler"].sampling_enabled = False
+        runtime = self._runtime()
+        self.assertNotIn("prepare_sampled", self.calls)
+        self.assertIsNone(runtime._megakernel_sampled)
+        del self.calls[:]
+        out, _ = self._round(runtime, self._batch())
+        self.assertIsNone(out)
+        self.assertEqual(self.calls, [])
+        out, _ = self._round(runtime, self._batch(is_all_greedy=True))
+        self.assertIsNotNone(out)
+        self.assertIn("deferred_argmax", self.calls)
+
+    def test_the_window_is_bound_after_the_kv_pools(self):
+        """The worker allocates the corrector's window with the KV pools, after the
+        runtime's __init__ and before the graphs capture (draft_sampler)."""
+        context = self.bindings["corrector_context"]
+        self.bindings["corrector_context"] = None
+        runtime = self.rt.K31DFlashRuntime(self._binding(), self.target)
+        self.assertIsNone(runtime._corrector_context)
+        self.bindings["corrector_context"] = context
+        runtime.draft_sampler(lm_head="lm_head")
+        self.assertIs(runtime._corrector_context, context)
+
+    def test_a_missing_window_fails_before_capture(self):
+        self.bindings["corrector_context"] = None
+        runtime = self.rt.K31DFlashRuntime(self._binding(), self.target)
+        with self.assertRaisesRegex(RuntimeError, "without its window"):
+            runtime.draft_sampler(lm_head="lm_head")
+
+    def test_a_pd_decode_server_starts_windows_before_the_draft(self):
+        self.bindings["corrector_cold_start"] = True
+        runner = self.bindings["target_worker"].model_runner
+        runner.req_to_token_pool.req_generation = None
+        self.target.prepare_sampled_accept = lambda **kw: False
+        runtime = self._runtime()
+        del self.calls[:]
+        batch = self._batch()
+        batch.reqs = []
+        self._round(runtime, batch)
+        self.assertLess(
+            self.calls.index("start_windows"), self.calls.index("draft_forward")
+        )
+
+
+# The round fixtures are shared; the selector draft's expectations are not.
+for _name in dir(K31DFlashRuntimeRound):
+    if _name.startswith("test_") and _name not in vars(K31DFlashRuntimeCorrector):
+        setattr(K31DFlashRuntimeCorrector, _name, None)
 
 
 class K31DFlashRuntimeRoundOnOlderSGLang(K31DFlashRuntimeRound):
@@ -1179,6 +1480,7 @@ class K31DFlashRuntimeGuard(unittest.TestCase):
             selector=object(),
             _selector_sampling_enabled=True,
             lilicorr=None,
+            corrector=None,
             _is_domino=False,
             _block_verification=False,
             _full_embed_gpu=None,
@@ -1212,16 +1514,40 @@ class K31DFlashRuntimeGuard(unittest.TestCase):
         )
 
     def test_no_setup_declines_the_runtime(self):
-        """The runtime declares no setup guards: SGLang binds it on the measured setup,
-        at TP8 and with decode graphs [1, 2, 4] alike; the target build and the draft
-        chain decide what runs (K31DFlashRuntimeRound)."""
-        self.assertEqual(self.runtime.guards, {})
+        """The runtime declares no setup guard it declines on: SGLang binds it on the
+        measured setup, at TP8 and with decode graphs [1, 2, 4] alike, with or without a
+        corrector draft (it serves both where SGLang binds the corrector's state); the
+        target build and the draft chain decide what runs (K31DFlashRuntimeRound)."""
+        serves_corrector = {
+            "corrector",
+            "corrector_cold_start",
+        } <= self.sgl.BINDINGS.keys()
+        self.assertEqual(
+            self.runtime.guards,
+            {"corrector": frozenset({False, True})} if serves_corrector else {},
+        )
+        correctors = (None, object()) if serves_corrector else (None,)
         for tp_size, graph_bs in ((16, (1,)), (8, (1,)), (16, (1, 2, 4))):
-            with self.subTest(tp_size=tp_size, graph_bs=graph_bs):
-                self._publish(tp_size=tp_size, graph_bs=graph_bs)
-                guard = self.sgl.DFlashGuard(self.runtime.guards)
-                self.assertEqual(guard.unmet(self.worker), [])
-                self.sgl.DFlashBinding(self.worker, frozenset(self.runtime.bindings))
+            for corrector in correctors:
+                with self.subTest(
+                    tp_size=tp_size, graph_bs=graph_bs, corrector=corrector
+                ):
+                    self._publish(tp_size=tp_size, graph_bs=graph_bs)
+                    self.worker.corrector = corrector
+                    # As bind_dflash_runtime: corrector drafts are declined by default.
+                    expected = {"corrector": False, **self.runtime.guards}
+                    guard = self.sgl.DFlashGuard(expected)
+                    self.assertEqual(guard.unmet(self.worker), [])
+                    self.sgl.DFlashBinding(
+                        self.worker, frozenset(self.runtime.bindings)
+                    )
+
+    def test_a_single_value_guard_still_declines_the_other_value(self):
+        if "corrector" not in self.sgl.GUARDS:
+            self.skipTest("this SGLang has no corrector guard")
+        self.worker.corrector = object()
+        unmet = self.sgl.DFlashGuard({"corrector": False}).unmet(self.worker)
+        self.assertEqual(unmet, ["corrector is True, expected False"])
 
 
 def _load(path, names, **scope):
