@@ -123,9 +123,11 @@ class KdaSplit:
     ``replayssm`` instead reads one committed slots[B] checkpoint (0 is valid,
     negative is padding), leaves persistent state/conv unchanged, and appends
     scratch_rows, conv_window [scratch,Q,3*dim,3], rawv, rawk, log-g and beta
-    tensors after F_B. Raw K/V are rounded to BF16 only on ring write; recurrence
-    retains FP32 conv values, matching stock nv_cutedsl verify. Commit remains
-    with the host. The Q16 gate uses two eight-column MMAs and one rendezvous.
+    tensors after F_B. Raw K/V are stored in the ring's element type (SGLang's
+    pool declares it: FP32 records keep the FP32 conv/SiLU values exactly, BF16
+    records round them to nearest even on write); the recurrence always retains
+    the FP32 values, matching stock nv_cutedsl verify. Commit remains with the
+    host. The Q16 gate uses two eight-column MMAs and one rendezvous.
     """
 
     def __init__(
@@ -388,12 +390,14 @@ class KdaSplit:
                             gates[t] = act(4 * T + t, Float32(gates[t]))
                         if cutlass.const_expr(self.replayssm):
                             if partition == 0:
-                                args[20][Int64(slot), head, t, thread] = BFloat16(k)
+                                args[20][Int64(slot), head, t, thread] = args[
+                                    20
+                                ].element_type(k)
                                 if thread == 0:
                                     args[22][Int64(slot), head, t] = betas[t]
                             if thread < self.rows:
                                 args[19][Int64(slot), head, t, value_base + thread] = (
-                                    BFloat16(v)
+                                    args[19].element_type(v)
                                 )
                             # Dense stock intermediate window: post-token raw taps,
                             # indexed by the scratch row, independently of state slot.
@@ -619,7 +623,7 @@ class KdaSplit:
             act = sigmoids(raw)
         q, k = acc[0] * act[0], acc[1] * act[1]
         betas = [act[2 + T + t] for t in range(T)]
-        args[20][Int64(slot), head, own, thread] = BFloat16(k)
+        args[20][Int64(slot), head, own, thread] = args[20].element_type(k)
         if thread == 0:
             args[22][Int64(slot), head, own] = act[3 + 2 * T]
         for section in cutlass.range_constexpr(2):
@@ -629,7 +633,9 @@ class KdaSplit:
         if thread < self.rows:
             for t in cutlass.range_constexpr(T):
                 v = acc[2 + t] * act[2 + t]
-                args[19][Int64(slot), head, t, value_base + thread] = BFloat16(v)
+                args[19][Int64(slot), head, t, value_base + thread] = args[
+                    19
+                ].element_type(v)
                 shared_v[advance(thread, self.rows * t)] = v
                 for i in cutlass.range_constexpr(3):
                     index = t + i + 1

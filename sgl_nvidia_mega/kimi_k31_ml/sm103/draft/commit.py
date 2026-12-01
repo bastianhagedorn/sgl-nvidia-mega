@@ -20,6 +20,10 @@ and sm_107). Lane l of a warp owns k = 4l..4l+3 of a column
 Every mul / add carries .rn so that ptxas cannot contract differently (Triton's SASS has no
 contraction beyond the update FMA).
 
+The raw k / v records are loaded in the dtype SGLang's pool declares for them: BF16 (widened
+exactly) or FP32 (``RECORD_BYTES``). The Triton fold loads either into FP32 the same way
+(``.to(tl.float32)``), so the fold stays a bitwise clone at both record widths.
+
 Grid (layers * HV, V / 64, B), 256 threads: warp w owns 8 columns of the CTA's 64. Before
 ``griddepcontrol.wait`` (the ring and h were written by kernels that completed before the
 previous kernel's wait): warp t (< 8) normalizes step t's k and exponentiates its gate into
@@ -52,6 +56,8 @@ from ..k3.common.primitives import (
 )
 
 STEPS, LANE_K, COLUMNS, WARPS = 8, 4, 64, 8
+# Record dtypes of the raw k / v rings the fold loads, by bytes per element.
+RECORD_BYTES = {torch.bfloat16: 2, torch.float32: 4}
 WARP_COLUMNS = COLUMNS // WARPS
 LOG2E = 1.4426950408889634  # f32 0x3FB8AA3B, Triton's exp lowering
 EPS = 1e-6  # f32 0x358637BD
@@ -105,11 +111,25 @@ class KdaCommit:
     strides, window request and step counts; then the scheduler's future relay (optional, 0 = none): the
     new_seq_lens and output_tokens buffer addresses, req_pool_indices [B] int64 and bonus [B] int64. With
     a relay, each request's new length (prefix + commit) and bonus token are scattered to its row there,
-    so SGLang's publish and stash skip their two scatter launches (FutureRelayBuffers)."""
+    so SGLang's publish and stash skip their two scatter launches (FutureRelayBuffers).
+    ``record_bytes``: 2 (BF16) or 4 (FP32) raw k / v records."""
 
-    def __init__(self, layers, heads, k_heads, dim, ring, conv_elems, track_interval):
+    def __init__(
+        self,
+        layers,
+        heads,
+        k_heads,
+        dim,
+        ring,
+        conv_elems,
+        track_interval,
+        record_bytes=2,
+    ):
         if dim != 128 or heads % k_heads or conv_elems % 8:
             raise ValueError("KdaCommit serves head dim 128 and 16-byte conv rows")
+        if record_bytes not in RECORD_BYTES.values():
+            raise ValueError("KdaCommit loads BF16 or FP32 raw k / v records")
+        self.record_bytes = record_bytes
         self.layers, self.heads, self.k_heads, self.dim, self.ring = (
             layers,
             heads,
@@ -282,7 +302,7 @@ class KdaCommit:
         every warp: its h columns into registers."""
         rawk, rawv, gk, beta = args[1:5]
         rawk_layer, rawv_layer, gk_layer, beta_layer = args[6:10]
-        K, R = self.dim, self.ring
+        K, R, size = self.dim, self.ring, self.record_bytes
         k_head = head // (self.heads // self.k_heads)
         row = (slot * self.heads + head) * R + warp
         ring_k = (
@@ -291,10 +311,24 @@ class KdaCommit:
                 Int64(layer) * rawk_layer
                 + ((slot * self.k_heads + k_head) * R + warp) * K
             )
-            * 2
+            * size
         )
-        words = load_words(ring_k + Int64(lane) * 8, count=2, mutable=True)
-        k = (bf16(words[0]), bf16(words[0], True), bf16(words[1]), bf16(words[1], True))
+        if cutlass.const_expr(size == 4):
+            k = load_words(
+                ring_k + Int64(lane) * 16,
+                count=4,
+                result_type=Float32,
+                word_type="f32",
+                mutable=True,
+            )
+        else:
+            words = load_words(ring_k + Int64(lane) * 8, count=2, mutable=True)
+            k = (
+                bf16(words[0]),
+                bf16(words[0], True),
+                bf16(words[1]),
+                bf16(words[1], True),
+            )
         total = butterfly(
             pair_sum(
                 mul_rn(k[0], k[0]),
@@ -316,11 +350,19 @@ class KdaCommit:
             kn[warp, lane * LANE_K + j] = div_full(k[j], root)
             decay[warp, lane * LANE_K + j] = ex2_approx(mul_rn(g[j], Float32(LOG2E)))
         ring_v = (
-            rawv + (Int64(layer) * rawv_layer + row * K + half * COLUMNS + 2 * lane) * 2
+            rawv
+            + (Int64(layer) * rawv_layer + row * K + half * COLUMNS + 2 * lane) * size
         )
-        pair = load_words(ring_v, count=1, mutable=True)[0]
-        values[warp, 2 * lane] = bf16(pair)
-        values[warp, 2 * lane + 1] = bf16(pair, True)
+        if cutlass.const_expr(size == 4):
+            pair = load_words(
+                ring_v, count=2, result_type=Float32, word_type="f32", mutable=True
+            )
+            values[warp, 2 * lane] = pair[0]
+            values[warp, 2 * lane + 1] = pair[1]
+        else:
+            pair = load_words(ring_v, count=1, mutable=True)[0]
+            values[warp, 2 * lane] = bf16(pair)
+            values[warp, 2 * lane + 1] = bf16(pair, True)
         if lane == 0:
             ring_beta = beta + (Int64(layer) * beta_layer + row) * 4
             betas[warp] = load_words(
@@ -369,7 +411,9 @@ class KdaCommit:
 
 @cache
 @compile_factory
-def compile_kda_commit(layers, heads, k_heads, dim, ring, conv_elems, track_interval):
+def compile_kda_commit(
+    layers, heads, k_heads, dim, ring, conv_elems, track_interval, record_bytes=2
+):
     # The request count is symbolic: one compile serves every batch the host commits (an
     # unpadded bs keyed the cache and compiled at serving time).
     vec32 = fake((cute.sym_int(),), (1,), torch.int32, 4)
@@ -382,14 +426,22 @@ def compile_kda_commit(layers, heads, k_heads, dim, ring, conv_elems, track_inte
         + (i64, i64, i64, i64, i32, i32)
         + (i64, i64, vec64, vec64)
     )
-    kernel = KdaCommit(layers, heads, k_heads, dim, ring, conv_elems, track_interval)
+    kernel = KdaCommit(
+        layers, heads, k_heads, dim, ring, conv_elems, track_interval, record_bytes
+    )
     return cached_compile(kernel, *args, make_fake_stream())
 
 
-def kda_commit_serves(rawk, window):
+def kda_commit_serves(rawk, rawv, window):
     """Whether KdaCommit folds this ring: it prefetches STEPS ring steps per slot and
-    folds at most STEPS accepted steps (``range_constexpr(STEPS)``, shared memory)."""
-    return rawk.shape[3] >= STEPS and window.shape[2] <= STEPS
+    folds at most STEPS accepted steps (``range_constexpr(STEPS)``, shared memory), and
+    loads raw k / v records of one dtype in ``RECORD_BYTES`` (the pool's declaration)."""
+    return (
+        rawk.shape[3] >= STEPS
+        and window.shape[2] <= STEPS
+        and rawk.dtype == rawv.dtype
+        and rawk.dtype in RECORD_BYTES
+    )
 
 
 def kda_commit(
@@ -412,8 +464,9 @@ def kda_commit(
 ):
     """Launch KdaCommit on the current stream. Tensors as the MambaPool holds them: temporal
     [layers, slots, HV, V, K] fp32, rawk [layers, slots, H, L, K] / rawv [layers, slots, HV, L, V]
-    bf16, gk [layers, slots, HV, L, K] / beta [layers, slots, HV, L] fp32, conv [layers, slots,
-    K-1, dim] and its intermediate window [layers, requests, D, K-1, dim] (KDA's dense layout)."""
+    records of one dtype, bf16 or fp32, gk [layers, slots, HV, L, K] / beta [layers, slots, HV, L]
+    fp32, conv [layers, slots, K-1, dim] bf16 and its intermediate window [layers, requests, D,
+    K-1, dim] bf16 (KDA's dense layout)."""
     layers, _, heads, dim, _ = temporal.shape
     k_heads, ring = rawk.shape[2], rawk.shape[3]
     conv_elems = conv.shape[2] * conv.shape[3]
@@ -421,11 +474,11 @@ def kda_commit(
         all(t[0].is_contiguous() for t in (temporal, rawk, rawv, gk, beta, conv))
         and window[0, 0].is_contiguous()
         and temporal.shape[4] == dim
-        and kda_commit_serves(rawk, window)
+        and kda_commit_serves(rawk, rawv, window)
         and window.shape[3:] == conv.shape[2:]
     )
     dtypes = (
-        rawk.dtype == rawv.dtype == conv.dtype == window.dtype == torch.bfloat16
+        conv.dtype == window.dtype == torch.bfloat16
         and temporal.dtype == gk.dtype == beta.dtype == torch.float32
         and slots.dtype == commit_lens.dtype == torch.int32
         and prefix_lens.dtype == track_slots.dtype == torch.int64
@@ -435,7 +488,14 @@ def kda_commit(
             "KdaCommit needs the MambaPool's per-slot layouts and int32 / int64 indices"
         )
     code = compile_kda_commit(
-        layers, heads, k_heads, dim, ring, conv_elems, track_interval
+        layers,
+        heads,
+        k_heads,
+        dim,
+        ring,
+        conv_elems,
+        track_interval,
+        RECORD_BYTES[rawk.dtype],
     )
     address = lambda t: cutlass.Int64(t.data_ptr())
     stride = lambda t, i=0: cutlass.Int64(t.stride(i))
