@@ -401,7 +401,9 @@ class K31DFlashRuntime:
             return None
         self._arm_plain_deferral("sampled accept")
         # The committed block after this accept (``commit_accept``): compiled with the build, not in a step.
-        index = self.device.index if self.device.index is not None else 0
+        # ``device`` is the worker's binding member: a str ("cuda:N") or a torch.device.
+        dev = torch.device(self.device)
+        index = dev.index if dev.index is not None else torch.cuda.current_device()
         compile_commit_accept(int(self.block_size), index)
         return built
 
